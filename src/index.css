@@ -1,63 +1,373 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ============================================================================
+ * ODILJON QORI — GLOBAL DESIGN TOKEN ARCHITECTURE (PHASE 01)
+ * 4 Coordinated Appearance Modes:
+ *   1. emerald-dark  (Premium Dark Emerald - Default)
+ *   2. ivory-light   (Warm Ivory Light)
+ *   3. oled-dark     (OLED Pure Dark)
+ *   4. auto          (Adaptive OS-Synced Theme)
+ * ============================================================================ */
+
+:root,
+[data-theme="emerald-dark"] {
+  /* Core Brand Palette */
+  --brand-midnight-emerald: #071A16;
+  --brand-deep-emerald: #103B2E;
+  --brand-jade: #1D6650;
+  --brand-luxury-gold: #D3B477;
+  --brand-warm-ivory: #F3EFE4;
+  --brand-sage: #A9B7AF;
+  --brand-dark-surface: #182621;
+
+  /* Semantic Surfaces (60-30-10 discipline) */
+  --bg-canvas: #071A16;
+  --bg-canvas-alt: #0A221C;
+  --bg-surface: #11231E;
+  --bg-surface-elevated: #182621;
+  --bg-surface-hover: #1E322B;
+  --bg-surface-muted: #0C1F1A;
+  --bg-glass: rgba(12, 31, 26, 0.78);
+  --bg-glass-strong: rgba(7, 26, 22, 0.90);
+  --bg-mushaf: #0C1F1A;
+
+  /* Text Hierarchy (WCAG AA+ Verified) */
+  --text-primary: #F3EFE4;
+  --text-secondary: #C6D1CA;
+  --text-muted: #93A59B;
+  --text-accent: #D3B477;
+  --text-on-accent: #071A16;
+
+  /* Borders & Specular Highlights */
+  --border-subtle: rgba(211, 180, 119, 0.14);
+  --border-default: rgba(211, 180, 119, 0.24);
+  --border-strong: rgba(211, 180, 119, 0.48);
+  --glass-specular: rgba(243, 239, 228, 0.08);
+
+  /* Semantic Accents & States */
+  --accent-primary: #D3B477;
+  --accent-primary-hover: #E2C892;
+  --accent-primary-soft: rgba(211, 180, 119, 0.14);
+  --accent-emerald: #103B2E;
+  --accent-jade: #1D6650;
+  --state-success: #34D399;
+  --state-success-bg: rgba(16, 185, 129, 0.12);
+  --state-warning: #EAB308;
+  --state-warning-bg: rgba(234, 179, 8, 0.12);
+  --state-danger: #FB7185;
+  --state-danger-bg: rgba(244, 63, 94, 0.12);
+
+  /* Elevation & Shadows */
+  --shadow-card: 0 8px 28px -8px rgba(0, 0, 0, 0.45);
+  --shadow-elevated: 0 20px 50px -16px rgba(0, 0, 0, 0.65);
+  --shadow-ambient-gold: 0 12px 32px -12px rgba(211, 180, 119, 0.22);
+
+  /* Typography */
+  --font-body: 'Manrope', system-ui, -apple-system, sans-serif;
+  --font-display: 'Plus Jakarta Sans', 'Manrope', system-ui, sans-serif;
+  --font-editorial: 'Cormorant Garamond', Georgia, serif;
+  --font-arabic-uthmani: 'Amiri Quran', 'Amiri', 'Noto Naskh Arabic', serif;
+  --font-arabic-naskh: 'Noto Naskh Arabic', 'Amiri', serif;
+  --font-arabic-scheherazade: 'Scheherazade New', 'Amiri', serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Focus Ring */
+  --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent-primary);
+
+  /* Motion Curves */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-theme="ivory-light"] {
+  --bg-canvas: #F3EFE4;
+  --bg-canvas-alt: #ECE6D7;
+  --bg-surface: #FAF8F2;
+  --bg-surface-elevated: #FFFFFF;
+  --bg-surface-hover: #EFEADF;
+  --bg-surface-muted: #E9E2D2;
+  --bg-glass: rgba(250, 248, 242, 0.84);
+  --bg-glass-strong: rgba(243, 239, 228, 0.94);
+  --bg-mushaf: #FDFBF6;
+
+  --text-primary: #071A16;
+  --text-secondary: #2B4239;
+  --text-muted: #566B62;
+  --text-accent: #8C6826;
+  --text-on-accent: #FAF8F2;
+
+  --border-subtle: rgba(16, 59, 46, 0.10);
+  --border-default: rgba(16, 59, 46, 0.18);
+  --border-strong: rgba(140, 104, 38, 0.46);
+  --glass-specular: rgba(255, 255, 255, 0.75);
+
+  --accent-primary: #103B2E;
+  --accent-primary-hover: #1D6650;
+  --accent-primary-soft: rgba(16, 59, 46, 0.10);
+  --accent-emerald: #103B2E;
+  --accent-jade: #1D6650;
+  --state-success: #0F766E;
+  --state-success-bg: rgba(15, 118, 110, 0.10);
+  --state-warning: #9A6700;
+  --state-warning-bg: rgba(154, 103, 0, 0.10);
+  --state-danger: #BE123C;
+  --state-danger-bg: rgba(190, 18, 60, 0.10);
+
+  --shadow-card: 0 6px 22px -8px rgba(7, 26, 22, 0.08);
+  --shadow-elevated: 0 20px 44px -16px rgba(7, 26, 22, 0.14);
+  --shadow-ambient-gold: 0 12px 28px -10px rgba(16, 59, 46, 0.16);
+}
+
+[data-theme="oled-dark"] {
+  --bg-canvas: #000000;
+  --bg-canvas-alt: #060B09;
+  --bg-surface: #0B1210;
+  --bg-surface-elevated: #111A17;
+  --bg-surface-hover: #17231F;
+  --bg-surface-muted: #070C0A;
+  --bg-glass: rgba(8, 13, 11, 0.84);
+  --bg-glass-strong: rgba(0, 0, 0, 0.94);
+  --bg-mushaf: #050807;
+
+  --text-primary: #F3EFE4;
+  --text-secondary: #C5D0C9;
+  --text-muted: #8B9B92;
+  --text-accent: #D3B477;
+  --text-on-accent: #000000;
+
+  --border-subtle: rgba(211, 180, 119, 0.14);
+  --border-default: rgba(211, 180, 119, 0.24);
+  --border-strong: rgba(211, 180, 119, 0.50);
+  --glass-specular: rgba(243, 239, 228, 0.06);
+
+  --accent-primary: #D3B477;
+  --accent-primary-hover: #E2C892;
+  --accent-primary-soft: rgba(211, 180, 119, 0.14);
+  --accent-emerald: #103B2E;
+  --accent-jade: #1D6650;
+  --state-success: #34D399;
+  --state-success-bg: rgba(16, 185, 129, 0.14);
+  --state-warning: #FACC15;
+  --state-warning-bg: rgba(250, 204, 21, 0.12);
+  --state-danger: #FB7185;
+  --state-danger-bg: rgba(244, 63, 94, 0.14);
+
+  --shadow-card: 0 8px 28px -8px rgba(0, 0, 0, 0.8);
+  --shadow-elevated: 0 24px 56px -16px rgba(0, 0, 0, 0.92);
+  --shadow-ambient-gold: 0 12px 32px -12px rgba(211, 180, 119, 0.18);
+}
+
+/* ============================================================================
+ * BASE ELEMENT RULES & ACCESSIBILITY
+ * ============================================================================ */
 
 @layer base {
-  :root {
-    --font-arabic: 'Amiri Quran', 'Amiri', 'Scheherazade New', serif;
-    --font-scheherazade: 'Scheherazade New', serif;
-    --font-sans: 'Plus Jakarta Sans', sans-serif;
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    scroll-behavior: smooth;
+    overflow-x: clip;
   }
 
   body {
-    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-body);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
+    transition: background-color 220ms var(--ease-out-expo), color 220ms var(--ease-out-expo);
+    overflow-x: clip;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button, a, input, select, textarea, [tabindex] {
+    outline: none;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    box-shadow: var(--focus-ring);
   }
 }
 
-.font-arabic {
-  font-family: 'Amiri Quran', 'Amiri', serif;
-  line-height: 2.2;
+/* ============================================================================
+ * TYPOGRAPHY & AUTHENTIC ARABIC QURAN SHAPING
+ * ============================================================================ */
+
+.font-display {
+  font-family: var(--font-display);
 }
 
-.font-scheherazade {
-  font-family: 'Scheherazade New', serif;
-  line-height: 2.0;
+.font-editorial {
+  font-family: var(--font-editorial);
 }
 
-/* Custom scrollbars */
+.font-arabic,
+.font-arabic-uthmani {
+  font-family: var(--font-arabic-uthmani);
+  letter-spacing: 0 !important;
+  word-spacing: 0.04em;
+  font-feature-settings: "kern" 1, "liga" 1, "calt" 1, "mark" 1, "mkmk" 1;
+  text-rendering: optimizeLegibility;
+  direction: rtl;
+}
+
+.font-arabic-naskh {
+  font-family: var(--font-arabic-naskh);
+  letter-spacing: 0 !important;
+  font-feature-settings: "kern" 1, "liga" 1, "calt" 1, "mark" 1, "mkmk" 1;
+  text-rendering: optimizeLegibility;
+  direction: rtl;
+}
+
+.font-scheherazade,
+.font-arabic-scheherazade {
+  font-family: var(--font-arabic-scheherazade);
+  letter-spacing: 0 !important;
+  font-feature-settings: "kern" 1, "liga" 1, "calt" 1, "mark" 1, "mkmk" 1;
+  text-rendering: optimizeLegibility;
+  direction: rtl;
+}
+
+.dir-rtl {
+  direction: rtl;
+}
+
+.dir-ltr {
+  direction: ltr;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============================================================================
+ * LIQUID GLASS, ELEVATION & TACTILE PRIMITIVES
+ * ============================================================================ */
+
+.surface-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+}
+
+.surface-elevated {
+  background-color: var(--bg-surface-elevated);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-elevated);
+}
+
+.liquid-glass {
+  background-color: var(--bg-glass);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  border: 1px solid var(--border-default);
+  box-shadow: inset 0 1px 0 var(--glass-specular), var(--shadow-elevated);
+}
+
+.liquid-glass-subtle {
+  background-color: var(--bg-glass);
+  backdrop-filter: blur(14px) saturate(125%);
+  -webkit-backdrop-filter: blur(14px) saturate(125%);
+  border: 1px solid var(--border-subtle);
+}
+
+.tactile-press {
+  transition: transform 160ms var(--ease-out-expo), background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+
+.tactile-press:active {
+  transform: scale(0.98);
+}
+
+/* Subtle architectural aurora backdrop (GPU-only, zero heavy blur repaints) */
+.aurora-canvas {
+  background-image:
+    radial-gradient(60% 42% at 88% 0%, rgba(29, 102, 80, 0.22) 0%, transparent 65%),
+    radial-gradient(48% 36% at 10% 14%, rgba(211, 180, 119, 0.08) 0%, transparent 60%);
+}
+
+[data-theme="ivory-light"] .aurora-canvas {
+  background-image:
+    radial-gradient(58% 40% at 88% 0%, rgba(16, 59, 46, 0.07) 0%, transparent 65%),
+    radial-gradient(44% 34% at 12% 12%, rgba(211, 180, 119, 0.14) 0%, transparent 60%);
+}
+
+[data-theme="oled-dark"] .aurora-canvas {
+  background-image:
+    radial-gradient(50% 35% at 85% 0%, rgba(16, 59, 46, 0.14) 0%, transparent 65%);
+}
+
+/* ============================================================================
+ * SCROLLBARS & AUDIO RANGE SLIDERS
+ * ============================================================================ */
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
+
 ::-webkit-scrollbar-track {
-  background: rgba(0, 0, 0, 0.05);
+  background: transparent;
 }
+
 ::-webkit-scrollbar-thumb {
-  background: rgba(212, 175, 55, 0.35);
+  background: var(--border-default);
   border-radius: 9999px;
 }
+
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(212, 175, 55, 0.6);
+  background: var(--border-strong);
 }
 
-/* Range input styling for audio seekbar */
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
 input[type="range"].gold-slider {
-  accent-color: #d4af37;
+  accent-color: var(--accent-primary);
 }
 
-/* Animated glow effects */
-@keyframes subtle-pulse {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1);
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* ============================================================================
+ * REDUCED MOTION & LOW-PERFORMANCE ACCESSIBILITY
+ * ============================================================================ */
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
   }
-  50% {
-    opacity: 0.85;
-    transform: scale(1.02);
+
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }
 
-.animate-subtle-pulse {
-  animation: subtle-pulse 3s infinite ease-in-out;
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
 }

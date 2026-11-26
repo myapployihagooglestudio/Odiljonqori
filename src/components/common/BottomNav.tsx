@@ -1,45 +1,60 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * ODILJON QORI QUR'ON - Mobile Bottom Navigation
+ * ODILJON QORI — Floating Liquid Glass Mobile Bottom Navigation
+ * Thumb-zone ergonomic navigation with >= 44px touch targets & <= 15% viewport height cap.
  */
 
 import React from 'react';
-import { Home, BookOpen, Bookmark, History, Settings } from 'lucide-react';
+import { Home, BookOpen, Headphones, Compass, User } from 'lucide-react';
+import { PrimaryRoute } from './Header';
+import { triggerHaptic } from '../../design-system/motion';
 
 interface BottomNavProps {
-  activeTab: string;
-  setActiveTab: (tab: string) => void;
+  activeTab: PrimaryRoute;
+  setActiveTab: (tab: PrimaryRoute) => void;
 }
 
 export const BottomNav: React.FC<BottomNavProps> = ({ activeTab, setActiveTab }) => {
-  const tabs = [
-    { id: 'home', label: 'Bosh sahifa', icon: Home },
-    { id: 'quran', label: 'Qur\'on', icon: BookOpen },
-    { id: 'favorites', label: 'Sevimlilar', icon: Bookmark },
-    { id: 'history', label: 'Tarix', icon: History },
-    { id: 'settings', label: 'Sozlamalar', icon: Settings },
+  const tabs: Array<{
+    id: PrimaryRoute;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    match: PrimaryRoute[];
+  }> = [
+    { id: 'home', label: 'Asosiy', icon: Home, match: ['home'] },
+    { id: 'quran', label: "Qur'on", icon: BookOpen, match: ['quran', 'surah_detail', 'reader'] },
+    { id: 'audio', label: 'Tilovat', icon: Headphones, match: ['audio'] },
+    { id: 'hub', label: 'Ibodat', icon: Compass, match: ['hub'] },
+    { id: 'favorites', label: 'Kabinet', icon: User, match: ['favorites', 'history', 'settings', 'admin'] },
   ];
 
   return (
-    <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#041510]/95 backdrop-blur-lg border-t border-[#d4af37]/20 pb-safe">
-      <div className="flex items-center justify-around h-16 px-2 max-w-md mx-auto">
+    <nav
+      aria-label="Mobil navigatsiya"
+      className="md:hidden fixed bottom-2.5 left-3 right-3 z-30 pb-safe pointer-events-none"
+    >
+      <div className="pointer-events-auto max-w-md mx-auto h-[60px] rounded-2xl liquid-glass px-1.5 grid grid-cols-5 items-center">
         {tabs.map((tab) => {
           const Icon = tab.icon;
-          const isActive = activeTab === tab.id;
+          const isActive = tab.match.includes(activeTab);
           return (
             <button
               key={tab.id}
-              onClick={() => setActiveTab(tab.id)}
-              className={`flex flex-col items-center justify-center flex-1 py-1 transition-all relative ${
-                isActive ? 'text-[#d4af37]' : 'text-[#8fa89e] hover:text-[#f8f6f0]'
+              type="button"
+              onClick={() => {
+                triggerHaptic('light');
+                setActiveTab(tab.id);
+              }}
+              aria-current={isActive ? 'page' : undefined}
+              className={`min-h-[46px] flex flex-col items-center justify-center rounded-xl transition-colors relative tactile-press ${
+                isActive
+                  ? 'text-[var(--text-accent)] bg-[var(--accent-primary-soft)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
-              {isActive && (
-                <span className="absolute -top-1 w-8 h-1 rounded-full bg-gradient-to-r from-transparent via-[#d4af37] to-transparent" />
-              )}
-              <Icon className={`w-5 h-5 transition-transform ${isActive ? 'scale-110' : ''}`} />
-              <span className="text-[10px] mt-1 font-medium tracking-tight truncate">
+              <Icon className="w-[20px] h-[20px]" />
+              <span className="text-[10px] mt-0.5 font-semibold tracking-tight whitespace-nowrap">
                 {tab.label}
               </span>
             </button>

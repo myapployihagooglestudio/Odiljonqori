@@ -1,13 +1,15 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * ODILJON QORI QUR'ON - Surah Card Component
+ * ODILJON QORI — Editorial Surah Card Component
+ * Zero-pill unboxed metadata, tabular numerals, all 4 theme modes supported.
  */
 
 import React from 'react';
-import { Play, BookOpen, Volume2, Clock } from 'lucide-react';
+import { Play, Pause, BookOpen } from 'lucide-react';
 import { Surah } from '../../types/quran';
 import { useAudio } from '../../context/AudioContext';
+import { triggerHaptic } from '../../design-system/motion';
 
 interface SurahCardProps {
   surah: Surah;
@@ -16,14 +18,18 @@ interface SurahCardProps {
 }
 
 export const SurahCard: React.FC<SurahCardProps> = ({ surah, onRead, onListen }) => {
-  const { playSurah, currentSurah, isPlaying } = useAudio();
+  const { playSurah, togglePlay, currentSurah, isPlaying } = useAudio();
 
-  const isCurrentPlaying = currentSurah?.number === surah.number && isPlaying;
+  const isCurrentSurah = currentSurah?.number === surah.number;
+  const isCurrentPlaying = isCurrentSurah && isPlaying;
   const hasAudio = Boolean(surah.audioUrl);
 
   const handlePlayClick = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (onListen) {
+    triggerHaptic('light');
+    if (isCurrentSurah) {
+      togglePlay();
+    } else if (onListen) {
       onListen(surah);
     } else {
       playSurah(surah);
@@ -31,95 +37,107 @@ export const SurahCard: React.FC<SurahCardProps> = ({ surah, onRead, onListen })
   };
 
   return (
-    <div 
+    <article
       onClick={() => onRead(surah.number)}
-      className={`group relative rounded-2xl p-4 sm:p-5 transition-all duration-300 cursor-pointer border ${
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onRead(surah.number);
+        }
+      }}
+      className={`group rounded-2xl p-5 transition-all duration-200 cursor-pointer flex flex-col justify-between gap-4 tactile-press ${
         isCurrentPlaying
-          ? 'bg-gradient-to-br from-[#0c2f24] to-[#041510] border-[#d4af37] shadow-xl shadow-[#d4af37]/15 ring-1 ring-[#d4af37]'
-          : 'bg-[#061d15]/80 hover:bg-[#092b21] border-[#d4af37]/20 hover:border-[#d4af37]/60 shadow-lg hover:shadow-xl'
+          ? 'bg-[var(--bg-surface-elevated)] border border-[var(--border-strong)] shadow-[var(--shadow-ambient-gold)]'
+          : 'surface-card hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]'
       }`}
     >
-      <div className="flex items-center justify-between gap-3 mb-3">
-        
-        {/* Left: Surah Number in Islamic star medallion */}
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[#041510] border border-[#d4af37]/40 flex items-center justify-center flex-shrink-0 group-hover:border-[#d4af37] transition-colors shadow-inner">
-            <span className="text-xs sm:text-sm font-bold text-[#d4af37] font-mono">
-              {surah.number}
-            </span>
+      {/* Top Row: Number, Names & Authentic Arabic Calligraphy */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-start gap-3.5 min-w-0">
+          <div
+            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 tabular-nums text-sm font-bold border transition-colors ${
+              isCurrentPlaying
+                ? 'bg-[var(--accent-primary)] text-[var(--text-on-accent)] border-transparent'
+                : 'bg-[var(--bg-surface-muted)] text-[var(--text-accent)] border-[var(--border-subtle)] group-hover:border-[var(--border-strong)]'
+            }`}
+          >
+            {surah.number}
           </div>
 
-          <div>
-            <h3 className="text-sm sm:text-base font-bold text-[#f8f6f0] group-hover:text-[#d4af37] transition-colors">
+          <div className="min-w-0">
+            <h3 className="text-base font-bold text-[var(--text-primary)] group-hover:text-[var(--text-accent)] transition-colors truncate">
               {surah.nameUzbek}
             </h3>
-            <p className="text-[11px] text-[#8fa89e]">
+            <p className="text-xs text-[var(--text-muted)] truncate mt-0.5">
               {surah.nameMeaning}
             </p>
           </div>
         </div>
 
-        {/* Right: Authentic Arabic Calligraphy */}
-        <div className="text-right">
-          <span className="font-arabic text-xl sm:text-2xl text-[#d4af37] leading-tight block">
+        <div className="text-right shrink-0">
+          <span className="font-arabic-uthmani text-2xl text-[var(--text-accent)] leading-tight block">
             {surah.nameArabic}
           </span>
-          <span className="text-[10px] text-[#8fa89e]">
-            {surah.nameTransliteration}
-          </span>
         </div>
       </div>
 
-      {/* Meta details & badges */}
-      <div className="flex items-center justify-between pt-2 border-t border-[#d4af37]/10 text-xs">
-        <div className="flex items-center gap-2">
-          <span className="text-[10px] px-2 py-0.5 rounded-md bg-[#041510] border border-[#d4af37]/20 text-[#8fa89e]">
-            {surah.revelationType === 'Makkah' ? 'Makkiy' : 'Madaniy'}
-          </span>
-          <span className="text-[10px] text-[#8fa89e]">
-            {surah.ayahCount} oyat
-          </span>
+      {/* Unboxed Clean Metadata Row (Zero-Pill Discipline) */}
+      <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)] pt-3 border-t border-[var(--border-subtle)]">
+        <div className="flex items-center gap-1.5 truncate tabular-nums">
+          <span>{surah.revelationType === 'Makkah' ? 'Makkiy' : 'Madaniy'}</span>
+          <span aria-hidden="true">·</span>
+          <span>{surah.ayahCount} oyat</span>
+          <span aria-hidden="true">·</span>
+          <span>{surah.juzNumbers[0]}-juz</span>
         </div>
 
-        {/* Audio status indicator badge */}
-        <div className="flex items-center gap-1.5">
-          {hasAudio ? (
-            <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-950/80 text-emerald-400 border border-emerald-500/30 flex items-center gap-1 font-medium">
-              <Volume2 className="w-3 h-3" /> Audio mavjud
-            </span>
-          ) : (
-            <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-950/60 text-amber-300/80 border border-amber-500/20 flex items-center gap-1">
-              <Clock className="w-3 h-3" /> Kutilmoqda
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* Hover Action Strip */}
-      <div className="mt-3 pt-3 border-t border-[#d4af37]/15 flex items-center gap-2">
-        <button
-          onClick={handlePlayClick}
-          className={`flex-1 py-1.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-            isCurrentPlaying
-              ? 'bg-[#d4af37] text-[#041510]'
-              : 'bg-[#0a2f24] hover:bg-[#d4af37] text-[#f8f6f0] hover:text-[#041510] border border-[#d4af37]/30'
+        <span
+          className={`font-medium shrink-0 ${
+            hasAudio ? 'text-[var(--state-success)]' : 'text-[var(--text-muted)]'
           }`}
         >
-          <Play className="w-3.5 h-3.5 fill-current" />
-          <span>{isCurrentPlaying ? "Tinglanmoqda" : "Tinglash"}</span>
+          {hasAudio ? 'Audio tayyor' : 'Audio kutilmoqda'}
+        </span>
+      </div>
+
+      {/* Action Controls */}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={handlePlayClick}
+          className={`flex-1 min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
+            isCurrentPlaying
+              ? 'bg-[var(--accent-primary)] text-[var(--text-on-accent)]'
+              : 'bg-[var(--bg-surface-muted)] hover:bg-[var(--accent-primary)] text-[var(--text-primary)] hover:text-[var(--text-on-accent)] border border-[var(--border-subtle)]'
+          }`}
+        >
+          {isCurrentPlaying ? (
+            <>
+              <Pause className="w-3.5 h-3.5 fill-current" />
+              <span>To'xtatish</span>
+            </>
+          ) : (
+            <>
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>Tinglash</span>
+            </>
+          )}
         </button>
 
         <button
+          type="button"
           onClick={(e) => {
             e.stopPropagation();
             onRead(surah.number);
           }}
-          className="py-1.5 px-3 rounded-xl text-xs font-medium bg-[#041510] hover:bg-[#0a2f24] text-[#8fa89e] hover:text-[#d4af37] border border-[#d4af37]/20 transition-all flex items-center gap-1"
+          className="min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold bg-transparent hover:bg-[var(--bg-surface-muted)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)] transition-colors flex items-center gap-1.5 whitespace-nowrap"
         >
           <BookOpen className="w-3.5 h-3.5" />
           <span>O'qish</span>
         </button>
       </div>
-    </div>
+    </article>
   );
 };

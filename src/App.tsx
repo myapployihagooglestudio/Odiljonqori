@@ -1,13 +1,15 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * ODILJON QORI QUR'ON - Main Application Controller
+ * ODILJON QORI — Main Application Shell & Adaptive Navigation Controller (Phase 01)
  */
 
-import React, { useState } from 'react';
-import { ThemeProvider } from './context/ThemeContext';
+import React, { useState, useEffect, useCallback } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { AudioProvider } from './context/AudioContext';
-import { Header } from './components/common/Header';
+import { Header, PrimaryRoute } from './components/common/Header';
+import { Sidebar } from './components/common/Sidebar';
 import { BottomNav } from './components/common/BottomNav';
 import { FloatingAudioPlayer } from './components/player/FloatingAudioPlayer';
 import { FullAudioPlayerModal } from './components/player/FullAudioPlayerModal';
@@ -16,103 +18,196 @@ import { HomeView } from './views/HomeView';
 import { QuranListView } from './views/QuranListView';
 import { SurahDetailView } from './views/SurahDetailView';
 import { QuranReaderView } from './views/QuranReaderView';
+import { AudioLibraryView } from './views/AudioLibraryView';
+import { IslamicHubView, HubSectionId } from './views/IslamicHubView';
 import { FavoritesView } from './views/FavoritesView';
 import { HistoryView } from './views/HistoryView';
 import { SettingsView } from './views/SettingsView';
 import { AdminView } from './views/AdminView';
+import { PAGE_TRANSITION, runViewTransition } from './design-system/motion';
 
-export default function App() {
-  const [activeTab, setActiveTab] = useState<string>('home');
+function AppShell() {
+  const { reducedMotion } = useTheme();
+  const [activeTab, setActiveTab] = useState<PrimaryRoute>('home');
+  const [hubSection, setHubSection] = useState<HubSectionId>('hifz');
   const [selectedSurahNumber, setSelectedSurahNumber] = useState<number>(1);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    return localStorage.getItem('odiljon_sidebar_collapsed') === 'true';
+  });
 
-  // Handle opening a Surah into the listening & reading detail view
-  const handleOpenSurah = (surahNumber: number) => {
-    setSelectedSurahNumber(surahNumber);
-    setActiveTab('surah_detail');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+  const navigateTo = useCallback(
+    (tab: PrimaryRoute, subSection?: string) => {
+      runViewTransition(() => {
+        if (tab === 'hub' && subSection) {
+          setHubSection(subSection as HubSectionId);
+        }
+        setActiveTab(tab);
+      }, reducedMotion);
+      window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
+    },
+    [reducedMotion]
+  );
+
+  const handleOpenSurah = useCallback(
+    (surahNumber: number) => {
+      setSelectedSurahNumber(surahNumber);
+      navigateTo('surah_detail');
+    },
+    [navigateTo]
+  );
+
+  const handleOpenInMushaf = useCallback(
+    (surahNumber: number) => {
+      setSelectedSurahNumber(surahNumber);
+      navigateTo('reader');
+    },
+    [navigateTo]
+  );
+
+  const handleToggleSidebar = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      localStorage.setItem('odiljon_sidebar_collapsed', String(next));
+      return next;
+    });
   };
 
+  // Keyboard-first navigation shortcuts (Alt+1..6)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+
+      if (e.key === '1') navigateTo('home');
+      else if (e.key === '2') navigateTo('quran');
+      else if (e.key === '3') navigateTo('reader');
+      else if (e.key === '4') navigateTo('audio');
+      else if (e.key === '5') navigateTo('hub');
+      else if (e.key === '6') navigateTo('settings');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [navigateTo]);
+
+  return (
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] aurora-canvas flex flex-col transition-colors duration-200">
+      {/* Skip to Main Content (Accessibility) */}
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-xl focus:bg-[var(--accent-primary)] focus:text-[var(--text-on-accent)] focus:font-bold"
+      >
+        Asosiy kontentga o'tish
+      </a>
+
+      {/* Strict 3-Zone Top Bar */}
+      <Header activeTab={activeTab} setActiveTab={(tab) => navigateTo(tab)} />
+
+      {/* Adaptive Desktop Split-Shell (Collapsible Sidebar + Generous 1440px Canvas) */}
+      <div className="flex-1 flex w-full max-w-[1440px] mx-auto">
+        <Sidebar
+          activeTab={activeTab}
+          setActiveTab={(tab) => navigateTo(tab)}
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={handleToggleSidebar}
+        />
+
+        <main
+          id="main-content"
+          className="flex-1 min-w-0 px-4 sm:px-6 lg:px-10 pt-6 sm:pt-8"
+        >
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeTab}
+              initial={reducedMotion ? false : PAGE_TRANSITION.initial}
+              animate={PAGE_TRANSITION.animate}
+              exit={reducedMotion ? undefined : PAGE_TRANSITION.exit}
+            >
+              {activeTab === 'home' && (
+                <HomeView
+                  onNavigateTab={(tab, sub) => navigateTo(tab, sub)}
+                  onOpenSurah={handleOpenSurah}
+                />
+              )}
+
+              {activeTab === 'quran' && (
+                <QuranListView
+                  onOpenSurah={handleOpenSurah}
+                  onOpenReader={handleOpenInMushaf}
+                  searchQuery={searchQuery}
+                  setSearchQuery={setSearchQuery}
+                />
+              )}
+
+              {activeTab === 'surah_detail' && (
+                <SurahDetailView
+                  surahNumber={selectedSurahNumber}
+                  onBack={() => navigateTo('quran')}
+                  onOpenSurah={handleOpenSurah}
+                  onOpenInMushaf={handleOpenInMushaf}
+                />
+              )}
+
+              {activeTab === 'reader' && (
+                <QuranReaderView
+                  initialSurahNumber={selectedSurahNumber}
+                  onNavigateSurah={(num) => setSelectedSurahNumber(num)}
+                />
+              )}
+
+              {activeTab === 'audio' && (
+                <AudioLibraryView onOpenSurah={handleOpenSurah} />
+              )}
+
+              {activeTab === 'hub' && (
+                <IslamicHubView
+                  initialSection={hubSection}
+                  onOpenSurah={handleOpenSurah}
+                />
+              )}
+
+              {activeTab === 'favorites' && (
+                <FavoritesView
+                  onOpenSurah={handleOpenSurah}
+                  onNavigateCabinet={(tab) => navigateTo(tab)}
+                />
+              )}
+
+              {activeTab === 'history' && (
+                <HistoryView
+                  onOpenSurah={handleOpenSurah}
+                  onNavigateCabinet={(tab) => navigateTo(tab)}
+                />
+              )}
+
+              {activeTab === 'settings' && (
+                <SettingsView onNavigateCabinet={(tab) => navigateTo(tab)} />
+              )}
+
+              {activeTab === 'admin' && <AdminView />}
+            </motion.div>
+          </AnimatePresence>
+        </main>
+      </div>
+
+      {/* Persistent Liquid Glass Mini Audio Bar */}
+      <FloatingAudioPlayer />
+
+      {/* Expanded Fullscreen Audio Player Modal */}
+      <FullAudioPlayerModal />
+
+      {/* Mobile Floating Liquid Glass Bottom Navigation */}
+      <BottomNav activeTab={activeTab} setActiveTab={(tab) => navigateTo(tab)} />
+    </div>
+  );
+}
+
+export default function App() {
   return (
     <ThemeProvider>
       <AudioProvider>
-        <div className="min-h-screen bg-[#030d0a] text-[#f8f6f0] flex flex-col font-sans transition-colors duration-200">
-          
-          {/* Top Navigation Bar */}
-          <Header
-            activeTab={activeTab}
-            setActiveTab={(tab) => {
-              setActiveTab(tab);
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            searchQuery={searchQuery}
-            setSearchQuery={setSearchQuery}
-          />
-
-          {/* Main App Canvas */}
-          <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-6 sm:pt-8">
-            {activeTab === 'home' && (
-              <HomeView
-                onNavigateTab={(tab) => setActiveTab(tab)}
-                onOpenSurah={handleOpenSurah}
-              />
-            )}
-
-            {activeTab === 'quran' && (
-              <QuranListView
-                onOpenSurah={handleOpenSurah}
-                searchQuery={searchQuery}
-                setSearchQuery={setSearchQuery}
-              />
-            )}
-
-            {activeTab === 'surah_detail' && (
-              <SurahDetailView
-                surahNumber={selectedSurahNumber}
-                onBack={() => setActiveTab('quran')}
-                onOpenSurah={(num) => handleOpenSurah(num)}
-              />
-            )}
-
-            {activeTab === 'reader' && (
-              <QuranReaderView
-                initialSurahNumber={selectedSurahNumber}
-                onNavigateSurah={(num) => setSelectedSurahNumber(num)}
-              />
-            )}
-
-            {activeTab === 'favorites' && (
-              <FavoritesView onOpenSurah={handleOpenSurah} />
-            )}
-
-            {activeTab === 'history' && (
-              <HistoryView onOpenSurah={handleOpenSurah} />
-            )}
-
-            {activeTab === 'settings' && (
-              <SettingsView />
-            )}
-
-            {activeTab === 'admin' && (
-              <AdminView />
-            )}
-          </main>
-
-          {/* Persistent Floating Audio Bar */}
-          <FloatingAudioPlayer />
-
-          {/* Fullscreen Expandable Audio Player Modal */}
-          <FullAudioPlayerModal />
-
-          {/* Mobile Bottom Navigation */}
-          <BottomNav
-            activeTab={activeTab === 'surah_detail' ? 'quran' : activeTab}
-            setActiveTab={(tab) => {
-              setActiveTab(tab);
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-          />
-        </div>
+        <AppShell />
       </AudioProvider>
     </ThemeProvider>
   );

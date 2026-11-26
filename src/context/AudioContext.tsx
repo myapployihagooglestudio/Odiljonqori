@@ -97,10 +97,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     navigator.mediaSession.metadata = new MediaMetadata({
       title: `${currentSurah.number}. ${currentSurah.nameUzbek} (${currentSurah.nameArabic})`,
-      artist: "Odiljon Qori",
+      artist: 'Odiljon Qori',
       album: "ODILJON QORI QUR'ON",
       artwork: [
-        { src: 'https://images.unsplash.com/photo-1542816417-0983c9c9ad53?auto=format&fit=crop&w=512&q=80', sizes: '512x512', type: 'image/jpeg' },
+        {
+          src: '/src/assets/images/qari_recitation_emblem_1795712732398.jpg',
+          sizes: '512x512',
+          type: 'image/jpeg',
+        },
       ],
     });
 

@@ -72,7 +72,7 @@ export const AdminView: React.FC = () => {
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
   // Workspace state
-  const [activeTab, setActiveTab] = useState<'surahs' | 'sync_studio' | 'firebase_backup' | 'logs'>('surahs');
+  const [activeTab, setActiveTab] = useState<'surahs' | 'sync_studio' | 'firebase_backup' | 'logs' | 'architecture'>('surahs');
   const [surahs, setSurahs] = useState<Surah[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'has_audio' | 'missing_audio' | 'published' | 'unpublished'>('all');
@@ -405,9 +405,9 @@ export const AdminView: React.FC = () => {
 
   if (authLoading) {
     return (
-      <div className="py-24 text-center text-[#8fa89e] flex flex-col items-center gap-3">
-        <RefreshCw className="w-8 h-8 text-[#d4af37] animate-spin" />
-        <span className="text-xs">Xavfsiz admin sessiyasi tekshirilmoqda...</span>
+      <div className="py-24 text-center text-[var(--text-muted)] flex flex-col items-center gap-3">
+        <RefreshCw className="w-8 h-8 text-[var(--text-accent)] animate-spin" />
+        <span className="text-sm">Xavfsiz admin sessiyasi tekshirilmoqda...</span>
       </div>
     );
   }
@@ -415,33 +415,31 @@ export const AdminView: React.FC = () => {
   // Strictly require verified server-authenticated permanent admin session
   if (!adminIdentity) {
     return (
-      <div className="max-w-md mx-auto my-10 p-6 sm:p-8 rounded-3xl bg-[#061d15] border border-[#d4af37]/40 shadow-2xl text-[#f8f6f0]">
+      <div className="max-w-md mx-auto my-10 p-6 sm:p-8 rounded-3xl surface-elevated text-[var(--text-primary)]">
         <div className="text-center space-y-2 mb-6">
-          <div className="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-[#d4af37] to-[#124e3b] p-[1.5px] flex items-center justify-center">
-            <div className="w-full h-full bg-[#041510] rounded-[14px] flex items-center justify-center">
-              <ShieldCheck className="w-7 h-7 text-[#d4af37]" />
-            </div>
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-[var(--accent-primary-soft)] border border-[var(--border-default)] flex items-center justify-center">
+            <ShieldCheck className="w-7 h-7 text-[var(--text-accent)]" />
           </div>
-          <h2 className="text-xl font-bold">Boshqaruv Markaziga Kirish</h2>
-          <p className="text-xs text-[#8fa89e]">
-            ODILJON QORI QUR'ON — Yagona doimiy administrator tizimi
+          <h2 className="text-xl font-bold text-[var(--text-primary)]">Boshqaruv Markaziga Kirish</h2>
+          <p className="text-xs text-[var(--text-muted)]">
+            ODILJON QORI — Yagona doimiy administrator tizimi
           </p>
         </div>
 
         {authError && (
-          <div className="mb-5 p-3.5 rounded-xl bg-rose-950/70 border border-rose-500/40 text-rose-200 text-xs flex items-center gap-2.5">
-            <AlertCircle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+          <div className="mb-5 p-3.5 rounded-xl bg-[var(--state-danger-bg)] border border-[var(--state-danger)]/40 text-[var(--state-danger)] text-xs flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 flex-shrink-0" />
             <span>{authError}</span>
           </div>
         )}
 
         <form onSubmit={handleAdminLogin} className="space-y-4" noValidate>
           <div>
-            <label htmlFor="admin-username-input" className="text-xs text-[#8fa89e] block mb-1.5 font-medium">
+            <label htmlFor="admin-username-input" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
               Foydalanuvchi nomi (Login)
             </label>
             <div className="relative">
-              <User className="w-4 h-4 text-[#8fa89e] absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <User className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
                 id="admin-username-input"
                 type="text"
@@ -449,18 +447,18 @@ export const AdminView: React.FC = () => {
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="Foydalanuvchi nomini kiriting"
-                className="w-full pl-10 pr-4 py-2.5 bg-[#041510] border border-[#d4af37]/30 rounded-xl text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
+                className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)]"
                 required
               />
             </div>
           </div>
 
           <div>
-            <label htmlFor="admin-password-input" className="text-xs text-[#8fa89e] block mb-1.5 font-medium">
+            <label htmlFor="admin-password-input" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
               Maxfiy parol
             </label>
             <div className="relative">
-              <Lock className="w-4 h-4 text-[#8fa89e] absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <Lock className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
                 id="admin-password-input"
                 type="password"
@@ -468,7 +466,7 @@ export const AdminView: React.FC = () => {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••••••"
-                className="w-full pl-10 pr-4 py-2.5 bg-[#041510] border border-[#d4af37]/30 rounded-xl text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
+                className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)]"
                 required
               />
             </div>
@@ -477,7 +475,7 @@ export const AdminView: React.FC = () => {
           <button
             type="submit"
             disabled={authSubmitting}
-            className="w-full py-3 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#b8952b] text-[#041510] font-bold text-xs uppercase tracking-wider hover:opacity-95 transition-opacity disabled:opacity-50 shadow-lg shadow-[#d4af37]/10"
+            className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 transition-opacity disabled:opacity-50 tactile-press"
           >
             {authSubmitting ? "Serverda tekshirilmoqda..." : "Tizimga kirish"}
           </button>
@@ -514,32 +512,32 @@ export const AdminView: React.FC = () => {
   const syncTargetSurah = surahs.find((s) => s.number === syncSurahNumber) || surahs[0];
 
   return (
-    <div className="max-w-6xl mx-auto space-y-6 pb-28 text-[#f8f6f0]">
+    <div className="max-w-6xl mx-auto space-y-6 pb-28 text-[var(--text-primary)]">
       
       {/* Top Header Bar */}
-      <div className="bg-[#061d15] border border-[#d4af37]/30 rounded-2xl p-4 sm:p-5 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-[#124e3b] border border-[#d4af37]/40 flex items-center justify-center">
-            <ShieldCheck className="w-5 h-5 text-[#d4af37]" />
+      <div className="surface-elevated rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5">
+          <div className="w-11 h-11 rounded-xl bg-[var(--accent-primary-soft)] border border-[var(--border-default)] flex items-center justify-center shrink-0">
+            <ShieldCheck className="w-5 h-5 text-[var(--text-accent)]" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-base sm:text-lg font-bold text-[#f8f6f0]">
-                ODILJON QORI QUR'ON — Boshqaruv Markazi
-              </h1>
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-500/30 flex items-center gap-1 font-semibold">
-                <UserCheck className="w-3 h-3" /> Admin: {adminIdentity.username}
-              </span>
-            </div>
-            <p className="text-[11px] text-[#8fa89e]">
+            <p className="text-xs font-semibold text-[var(--state-success)] inline-flex items-center gap-1.5">
+              <UserCheck className="w-3.5 h-3.5" />
+              <span>Tasdiqlangan administrator: {adminIdentity.username}</span>
+            </p>
+            <h1 className="text-lg sm:text-xl font-bold text-[var(--text-primary)]">
+              ODILJON QORI — Boshqaruv Markazi
+            </h1>
+            <p className="text-xs text-[var(--text-muted)]">
               Firestore va Firebase Storage bilan haqiqiy sinxronlashgan boshqaruv
             </p>
           </div>
         </div>
 
         <button
+          type="button"
           onClick={handleSignOut}
-          className="px-3 py-1.5 rounded-xl bg-rose-950/40 text-rose-300 hover:bg-rose-900/60 border border-rose-500/20 text-xs flex items-center gap-1.5 transition-colors self-start md:self-auto"
+          className="min-h-[40px] px-4 rounded-xl bg-[var(--state-danger-bg)] text-[var(--state-danger)] border border-[var(--state-danger)]/30 text-xs font-semibold flex items-center gap-1.5 transition-colors self-start md:self-auto"
         >
           <LogOut className="w-3.5 h-3.5" />
           <span>Chiqish</span>
@@ -549,59 +547,69 @@ export const AdminView: React.FC = () => {
       {/* Global Feedback Banner */}
       {feedbackMessage && (
         <div
-          className={`p-3.5 rounded-xl border text-xs flex items-center gap-2 animate-fadeIn ${
+          className={`p-3.5 rounded-xl border text-xs flex items-center gap-2 ${
             feedbackMessage.isError
-              ? 'bg-rose-950/70 border-rose-500 text-rose-200'
-              : 'bg-[#124e3b] border-[#d4af37] text-[#f3e5ab]'
+              ? 'bg-[var(--state-danger-bg)] border-[var(--state-danger)]/40 text-[var(--state-danger)]'
+              : 'bg-[var(--state-success-bg)] border-[var(--state-success)]/40 text-[var(--state-success)]'
           }`}
         >
           {feedbackMessage.isError ? (
-            <AlertCircle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+            <AlertCircle className="w-4 h-4 flex-shrink-0" />
           ) : (
-            <CheckCircle2 className="w-4 h-4 text-[#d4af37] flex-shrink-0" />
+            <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
           )}
           <span>{feedbackMessage.text}</span>
         </div>
       )}
 
       {/* Overview Stat Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <div className="p-3.5 rounded-xl bg-[#061d15] border border-[#d4af37]/20">
-          <span className="text-[11px] text-[#8fa89e] block">Jami Suralar</span>
-          <span className="text-xl font-bold text-[#f8f6f0]">{surahs.length} / 114</span>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+        <div className="p-4 rounded-2xl surface-card">
+          <span className="text-xs text-[var(--text-muted)] block">Jami Suralar</span>
+          <span className="text-2xl font-extrabold tabular-nums text-[var(--text-primary)] mt-1 block">
+            {surahs.length} / 114
+          </span>
         </div>
-        <div className="p-3.5 rounded-xl bg-[#061d15] border border-[#d4af37]/20">
-          <span className="text-[11px] text-[#8fa89e] block">Audio yuklangan</span>
-          <span className="text-xl font-bold text-emerald-400">{totalWithAudio} ta</span>
+        <div className="p-4 rounded-2xl surface-card">
+          <span className="text-xs text-[var(--text-muted)] block">Audio yuklangan</span>
+          <span className="text-2xl font-extrabold tabular-nums text-[var(--state-success)] mt-1 block">
+            {totalWithAudio} ta
+          </span>
         </div>
-        <div className="p-3.5 rounded-xl bg-[#061d15] border border-[#d4af37]/20">
-          <span className="text-[11px] text-[#8fa89e] block">Audio kutilmoqda</span>
-          <span className="text-xl font-bold text-amber-400">{114 - totalWithAudio} ta</span>
+        <div className="p-4 rounded-2xl surface-card">
+          <span className="text-xs text-[var(--text-muted)] block">Audio kutilmoqda</span>
+          <span className="text-2xl font-extrabold tabular-nums text-[var(--state-warning)] mt-1 block">
+            {114 - totalWithAudio} ta
+          </span>
         </div>
-        <div className="p-3.5 rounded-xl bg-[#061d15] border border-[#d4af37]/20">
-          <span className="text-[11px] text-[#8fa89e] block">Sinxron tekshirilgan</span>
-          <span className="text-xl font-bold text-[#d4af37]">{totalVerifiedSync} ta sura</span>
+        <div className="p-4 rounded-2xl surface-card">
+          <span className="text-xs text-[var(--text-muted)] block">Sinxron tekshirilgan</span>
+          <span className="text-2xl font-extrabold tabular-nums text-[var(--text-accent)] mt-1 block">
+            {totalVerifiedSync} ta sura
+          </span>
         </div>
       </div>
 
       {/* Tabs */}
-      <div className="flex items-center gap-2 border-b border-[#d4af37]/20 pb-2 overflow-x-auto">
+      <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] pb-3 overflow-x-auto scrollbar-none">
         {[
-          { id: 'surahs', label: '114 ta Sura va Audio Yuklash', icon: Layers },
-          { id: 'sync_studio', label: 'Oyat Sinxronlash Studiyasi', icon: Sliders },
-          { id: 'firebase_backup', label: 'Firebase & Zaxira Nusxalar', icon: Database },
-          { id: 'logs', label: 'Tizim Jurnali (Audit)', icon: Activity },
+          { id: 'surahs', label: '114 ta Sura va Audio', icon: Layers },
+          { id: 'sync_studio', label: 'Oyat Sinxronlash', icon: Sliders },
+          { id: 'firebase_backup', label: 'Firebase va Zaxira', icon: Database },
+          { id: 'logs', label: 'Audit Jurnali', icon: Activity },
+          { id: 'architecture', label: 'Ekotizim Modullari', icon: ShieldCheck },
         ].map((tab) => {
           const Icon = tab.icon;
           const isActive = activeTab === tab.id;
           return (
             <button
               key={tab.id}
+              type="button"
               onClick={() => setActiveTab(tab.id as any)}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all ${
+              className={`flex items-center gap-2 px-4 min-h-[40px] rounded-xl text-xs font-semibold whitespace-nowrap transition-colors ${
                 isActive
-                  ? 'bg-[#d4af37] text-[#041510] shadow-md shadow-[#d4af37]/20'
-                  : 'bg-[#061d15] text-[#8fa89e] hover:text-[#f8f6f0] border border-[#d4af37]/20'
+                  ? 'bg-[var(--accent-primary)] text-[var(--text-on-accent)]'
+                  : 'surface-card text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
               <Icon className="w-3.5 h-3.5" />
@@ -683,7 +691,7 @@ export const AdminView: React.FC = () => {
                       setUploadError(null);
                     }}
                     className={`p-3.5 hover:bg-[#092b21] cursor-pointer flex items-center justify-between transition-colors ${
-                      isSelected ? 'bg-[#124e3b]/50 border-l-4 border-l-[#d4af37]' : ''
+                      isSelected ? 'bg-[#124e3b]/60 ring-1 ring-inset ring-[#d4af37]/60' : ''
                     }`}
                   >
                     <div className="flex items-center gap-3">
@@ -1382,6 +1390,65 @@ export const AdminView: React.FC = () => {
               Hozircha tizim jurnali bo'sh.
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB 5: PHASE 01 ADMIN INTERFACE DESIGN FOUNDATION */}
+      {activeTab === 'architecture' && (
+        <div className="space-y-4">
+          <div className="surface-card rounded-2xl p-6 space-y-2">
+            <h3 className="text-base font-bold text-[var(--text-primary)]">
+              Boshqaruv Markazi Ekotizim Arxitekturasi
+            </h3>
+            <p className="text-xs text-[var(--text-muted)] leading-relaxed max-w-2xl">
+              Mavjud 114 sura boshqaruvi, Firebase Storage audio yuklash, oyat sinxronlash, zaxira nusxalar va audit jurnali to'liq ishlamoqda. Quyidagi kengaytirilgan boshqaruv modullari 2-bosqich backend integratsiyasi uchun dizayn tizimiga tayyorlandi:
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {[
+              {
+                name: 'Qori Boshqaruvi',
+                status: 'Faol (Odiljon Qori)',
+                desc: 'Qori biografiyasi, rivoyat ma\'lumotlari va audio sifat standartlari.',
+              },
+              {
+                name: 'Sura va Audio Boshqaruvi',
+                status: 'Faol (Firebase)',
+                desc: '114 sura MP3 yuklash, almashtirish, davomiylik va nashr holati.',
+              },
+              {
+                name: 'Tarjimalar va Tafsir',
+                status: '2-bosqich rejasi',
+                desc: "Ko'p tilli tarjimalar va tasdiqlangan tafsir matnlarini tahrirlash.",
+              },
+              {
+                name: 'Foydalanuvchilar va Analitika',
+                status: '2-bosqich rejasi',
+                desc: 'Tinglash statistikasi, eng ko\'p o\'qilgan suralar va obunachilar tahlili.',
+              },
+              {
+                name: 'Bildirishnomalar Markazi',
+                status: '2-bosqich rejasi',
+                desc: 'Juma va Ramazon eslatmalari hamda yangi yuklangan tilovat xabarnomalari.',
+              },
+              {
+                name: 'Storage va Tizim Salomatligi',
+                status: 'Faol (Firestore Probe)',
+                desc: 'Firestore jonli ulanish tekshiruvi, kesh nazorati va JSON zaxira eksporti.',
+              },
+            ].map((mod) => (
+              <div key={mod.name} className="surface-card rounded-2xl p-5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-sm font-bold text-[var(--text-primary)]">{mod.name}</h4>
+                  <span className="text-[11px] font-semibold text-[var(--text-accent)] shrink-0">
+                    {mod.status}
+                  </span>
+                </div>
+                <p className="text-xs text-[var(--text-muted)] leading-relaxed">{mod.desc}</p>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </div>

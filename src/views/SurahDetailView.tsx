@@ -1,44 +1,49 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * ODILJON QORI QUR'ON - Surah Audio & Ayah Synchronization View
+ * ODILJON QORI — Surah Detail & Synchronized Ayah Listening View
  */
 
 import React, { useEffect, useState, useRef } from 'react';
-import { 
-  Play, 
-  Pause, 
-  ChevronLeft, 
-  ChevronRight, 
-  Bookmark, 
-  Share2, 
-  Copy, 
-  Check, 
-  Volume2, 
-  Sparkles, 
-  Settings2,
-  Clock,
-  Repeat,
-  Repeat1
+import {
+  Play,
+  Pause,
+  ChevronLeft,
+  ChevronRight,
+  Bookmark,
+  Copy,
+  Check,
+  Volume2,
+  BookOpen,
 } from 'lucide-react';
 import { Surah, Ayah } from '../types/quran';
-import { getSurahByNumber, getAyahsForSurahNumber, toggleBookmark, isAyahBookmarked } from '../services/storageService';
+import {
+  getSurahByNumber,
+  getAyahsForSurahNumber,
+  toggleBookmark,
+  isAyahBookmarked,
+} from '../services/storageService';
 import { useAudio } from '../context/AudioContext';
 import { useTheme } from '../context/ThemeContext';
+import { SurfaceCard, LoadingSkeleton } from '../components/ui/DesignPrimitives';
+import { triggerHaptic } from '../design-system/motion';
 
 interface SurahDetailViewProps {
   surahNumber: number;
   onBack: () => void;
   onOpenSurah: (num: number) => void;
+  onOpenInMushaf?: (num: number) => void;
 }
 
 export const SurahDetailView: React.FC<SurahDetailViewProps> = ({
   surahNumber,
   onBack,
   onOpenSurah,
+  onOpenInMushaf,
 }) => {
   const [surah, setSurah] = useState<Surah | null>(null);
   const [ayahs, setAyahs] = useState<Ayah[]>([]);
+  const [loading, setLoading] = useState(true);
   const [copiedAyah, setCopiedAyah] = useState<number | null>(null);
 
   const {
@@ -48,59 +53,79 @@ export const SurahDetailView: React.FC<SurahDetailViewProps> = ({
     playSurah,
     togglePlay,
     seekToAyah,
-    repeatMode,
-    setRepeatMode,
   } = useAudio();
 
-  const { 
-    fontSize, 
-    arabicFont, 
-    showTranslation, 
-    showTransliteration, 
-    autoScroll, 
-    setAutoScroll 
+  const {
+    fontSize,
+    arabicFont,
+    showTranslation,
+    showTransliteration,
+    autoScroll,
+    setAutoScroll,
   } = useTheme();
 
   const ayahRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   useEffect(() => {
-    getSurahByNumber(surahNumber).then(setSurah);
-    getAyahsForSurahNumber(surahNumber).then(setAyahs);
+    let active = true;
+    setLoading(true);
+    Promise.all([getSurahByNumber(surahNumber), getAyahsForSurahNumber(surahNumber)]).then(
+      ([s, list]) => {
+        if (active) {
+          setSurah(s);
+          setAyahs(list);
+          setLoading(false);
+        }
+      }
+    );
+    return () => {
+      active = false;
+    };
   }, [surahNumber]);
 
-  // Auto-scroll to active Ayah if autoScroll is enabled
   useEffect(() => {
-    if (autoScroll && activeAyahNumber && ayahRefs.current[activeAyahNumber]) {
+    if (
+      autoScroll &&
+      currentSurah?.number === surahNumber &&
+      activeAyahNumber &&
+      ayahRefs.current[activeAyahNumber]
+    ) {
       ayahRefs.current[activeAyahNumber]?.scrollIntoView({
         behavior: 'smooth',
         block: 'center',
       });
     }
-  }, [activeAyahNumber, autoScroll]);
+  }, [activeAyahNumber, autoScroll, currentSurah?.number, surahNumber]);
 
-  if (!surah) {
+  if (loading || !surah) {
     return (
-      <div className="py-20 text-center text-[#8fa89e]">
-        Sura ma'lumotlari yuklanmoqda...
+      <div className="max-w-4xl mx-auto py-8">
+        <LoadingSkeleton rows={5} />
       </div>
     );
   }
 
   const isCurrentPlaying = currentSurah?.number === surah.number && isPlaying;
+  const fontClass =
+    arabicFont === 'scheherazade'
+      ? 'font-arabic-scheherazade'
+      : arabicFont === 'naskh'
+      ? 'font-arabic-naskh'
+      : 'font-arabic-uthmani';
 
-  const fontClass = arabicFont === 'scheherazade' ? 'font-scheherazade' : 'font-arabic';
   const fontSizeClass =
     fontSize === 'normal'
-      ? 'text-xl sm:text-2xl'
+      ? 'text-2xl sm:text-3xl leading-[2.35]'
       : fontSize === 'large'
-      ? 'text-2xl sm:text-3xl'
-      : 'text-3xl sm:text-4xl';
+      ? 'text-3xl sm:text-4xl leading-[2.45]'
+      : 'text-4xl sm:text-5xl leading-[2.55]';
 
   const handleCopy = (ayah: Ayah) => {
     const text = `${ayah.textArabic}\n${ayah.textUzbek || ''}\n(${surah.nameUzbek} surasi, ${ayah.ayahNumber}-oyat)`;
     navigator.clipboard.writeText(text);
     setCopiedAyah(ayah.ayahNumber);
-    setTimeout(() => setCopiedAyah(null), 2000);
+    triggerHaptic('light');
+    setTimeout(() => setCopiedAyah(null), 1800);
   };
 
   const handleAyahClick = (ayah: Ayah) => {
@@ -112,36 +137,38 @@ export const SurahDetailView: React.FC<SurahDetailViewProps> = ({
   };
 
   return (
-    <div className="max-w-4xl mx-auto space-y-6 pb-28">
-      
-      {/* Top Navigation & Surah Switcher */}
-      <div className="flex items-center justify-between">
+    <div className="max-w-4xl mx-auto space-y-6 pb-32">
+      {/* Top Breadcrumb & Prev/Next Bar */}
+      <div className="flex items-center justify-between gap-3">
         <button
+          type="button"
           onClick={onBack}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#061d15] text-[#8fa89e] hover:text-[#d4af37] border border-[#d4af37]/20 text-xs transition-colors"
+          className="min-h-[42px] px-3.5 rounded-xl surface-card hover:border-[var(--border-strong)] text-xs sm:text-sm font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 tactile-press"
         >
-          <ChevronLeft className="w-4 h-4" />
-          <span>Suriyalar ro'yxatiga</span>
+          <ChevronLeft className="w-4 h-4 text-[var(--text-accent)]" />
+          <span>Suralar ro'yxati</span>
         </button>
 
         <div className="flex items-center gap-2">
           {surahNumber > 1 && (
             <button
+              type="button"
               onClick={() => onOpenSurah(surahNumber - 1)}
-              className="p-2 rounded-xl bg-[#061d15] text-[#8fa89e] hover:text-[#f8f6f0] border border-[#d4af37]/20 text-xs"
-              title="Oldingi sura"
+              aria-label="Oldingi sura"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl surface-card text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
           )}
-          <span className="text-xs font-mono text-[#d4af37]">
+          <span className="text-xs font-mono tabular-nums text-[var(--text-accent)] px-1">
             {surah.number} / 114
           </span>
           {surahNumber < 114 && (
             <button
+              type="button"
               onClick={() => onOpenSurah(surahNumber + 1)}
-              className="p-2 rounded-xl bg-[#061d15] text-[#8fa89e] hover:text-[#f8f6f0] border border-[#d4af37]/20 text-xs"
-              title="Keyingi sura"
+              aria-label="Keyingi sura"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl surface-card text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               <ChevronRight className="w-4 h-4" />
             </button>
@@ -149,92 +176,94 @@ export const SurahDetailView: React.FC<SurahDetailViewProps> = ({
         </div>
       </div>
 
-      {/* Hero Surah Card */}
-      <div className="relative rounded-3xl bg-gradient-to-b from-[#0a2f24] to-[#041510] border border-[#d4af37]/40 p-6 sm:p-8 text-center text-[#f8f6f0] shadow-2xl overflow-hidden">
-        
-        {/* Subtle decorative background ring */}
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-80 h-80 rounded-full border border-[#d4af37]/10 pointer-events-none" />
+      {/* Editorial Surah Hero Plate */}
+      <SurfaceCard elevated padding="lg" className="text-center space-y-4">
+        <p className="text-xs font-medium text-[var(--text-muted)] tabular-nums">
+          {surah.revelationType === 'Makkah' ? 'Makkiy' : 'Madaniy'} · {surah.ayahCount} oyat ·{' '}
+          {surah.juzNumbers.join(', ')}-juz ·{' '}
+          <span className={surah.audioUrl ? 'text-[var(--state-success)]' : ''}>
+            {surah.audioUrl ? 'Odiljon Qori audiosi tayyor' : 'Audio kutilmoqda'}
+          </span>
+        </p>
 
-        <div className="relative z-10 space-y-2">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#041510] border border-[#d4af37]/30 text-xs text-[#d4af37]">
-            <span>{surah.revelationType === 'Makkah' ? 'Makkiy' : 'Madaniy'}</span>
-            <span>•</span>
-            <span>{surah.ayahCount} oyat</span>
-            <span>•</span>
-            <span>{surah.juzNumbers.join(', ')}-pora</span>
-          </div>
+        <h1 className="text-2xl sm:text-3xl font-extrabold text-[var(--text-primary)]">
+          {surah.number}. {surah.nameUzbek}
+        </h1>
 
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-[#f8f6f0]">
-            {surah.number}. {surah.nameUzbek}
-          </h1>
+        <p className="font-arabic-uthmani text-4xl sm:text-5xl text-[var(--text-accent)] leading-relaxed">
+          {surah.nameArabic}
+        </p>
 
-          <p className="text-3xl sm:text-5xl font-arabic text-[#d4af37] leading-relaxed drop-shadow my-2">
-            {surah.nameArabic}
-          </p>
+        <p className="text-sm text-[var(--text-muted)]">
+          {surah.nameTransliteration} — «{surah.nameMeaning}»
+        </p>
 
-          <p className="text-xs sm:text-sm text-[#8fa89e]">
-            {surah.nameTransliteration} — «{surah.nameMeaning}»
-          </p>
+        <div className="pt-3 flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic('light');
+              if (currentSurah?.number === surah.number) togglePlay();
+              else playSurah(surah);
+            }}
+            className="min-h-[44px] px-6 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] text-sm font-bold inline-flex items-center gap-2 tactile-press"
+          >
+            {isCurrentPlaying ? (
+              <>
+                <Pause className="w-4 h-4 fill-current" />
+                <span>To'xtatish</span>
+              </>
+            ) : (
+              <>
+                <Play className="w-4 h-4 fill-current" />
+                <span>Tilovatni tinglash</span>
+              </>
+            )}
+          </button>
 
-          {/* Master Play Button */}
-          <div className="pt-4 flex flex-wrap items-center justify-center gap-3">
+          {onOpenInMushaf && (
             <button
-              onClick={() => {
-                if (currentSurah?.number === surah.number) {
-                  togglePlay();
-                } else {
-                  playSurah(surah);
-                }
-              }}
-              className="px-6 py-2.5 rounded-full bg-gradient-to-r from-[#d4af37] to-[#b8952b] text-[#041510] font-bold text-xs sm:text-sm flex items-center gap-2 hover:scale-105 active:scale-95 transition-all shadow-lg shadow-[#d4af37]/20"
+              type="button"
+              onClick={() => onOpenInMushaf(surah.number)}
+              className="min-h-[44px] px-4 rounded-xl bg-[var(--bg-surface-muted)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-subtle)] text-sm font-semibold text-[var(--text-primary)] inline-flex items-center gap-2 transition-colors"
             >
-              {isCurrentPlaying ? (
-                <>
-                  <Pause className="w-4 h-4 fill-current" />
-                  <span>To'xtatish</span>
-                </>
-              ) : (
-                <>
-                  <Play className="w-4 h-4 fill-current" />
-                  <span>Tilovatni tinglash</span>
-                </>
-              )}
+              <BookOpen className="w-4 h-4 text-[var(--text-accent)]" />
+              <span>Mushafda o'qish</span>
             </button>
+          )}
 
-            {/* Auto-Scroll Toggle */}
-            <button
-              onClick={() => setAutoScroll(!autoScroll)}
-              className={`px-4 py-2 rounded-full text-xs font-semibold border transition-all flex items-center gap-1.5 ${
-                autoScroll
-                  ? 'bg-[#124e3b] text-[#f3e5ab] border-[#d4af37]'
-                  : 'bg-[#061d15] text-[#8fa89e] border-[#d4af37]/20 hover:text-[#f8f6f0]'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[#d4af37]" />
-              <span>Avto-siljish: {autoScroll ? 'Yoqilgan' : 'O\'chirilgan'}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setAutoScroll(!autoScroll)}
+            className={`min-h-[44px] px-4 rounded-xl border text-xs font-semibold transition-colors ${
+              autoScroll
+                ? 'bg-[var(--accent-primary-soft)] border-[var(--border-strong)] text-[var(--text-accent)]'
+                : 'bg-[var(--bg-surface-muted)] border-[var(--border-subtle)] text-[var(--text-muted)]'
+            }`}
+          >
+            Avto-siljish: {autoScroll ? 'Yoqilgan' : "O'chirilgan"}
+          </button>
         </div>
-      </div>
+      </SurfaceCard>
 
-      {/* Bismillah Header (except Surah 9 At-Tawbah) */}
-      {surah.number !== 9 && (
-        <div className="text-center py-6 border-b border-[#d4af37]/20">
-          <p className="font-arabic text-2xl sm:text-3xl text-[#d4af37] leading-loose drop-shadow">
+      {/* Bismillah */}
+      {surah.number !== 9 && surah.number !== 1 && (
+        <div className="text-center py-5 border-b border-[var(--border-subtle)]">
+          <p className="font-arabic-uthmani text-3xl text-[var(--text-accent)] leading-relaxed">
             بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ
           </p>
-          <p className="text-xs text-[#8fa89e] mt-1">
-            Mehribon va rahmli Alloh nomi bilan (boshlayman)
+          <p className="text-xs text-[var(--text-muted)] mt-1">
+            Mehribon va rahmli Alloh nomi bilan boshlayman
           </p>
         </div>
       )}
 
-      {/* Ayah Stream */}
-      <div className="space-y-4">
+      {/* Synchronized Ayah Stream */}
+      <SurfaceCard padding="none" className="divide-y divide-[var(--border-subtle)] overflow-hidden">
         {ayahs.map((ayah) => {
-          const isActive = activeAyahNumber === ayah.ayahNumber;
+          const isActive =
+            currentSurah?.number === surah.number && activeAyahNumber === ayah.ayahNumber;
           const bookmarked = isAyahBookmarked(surah.number, ayah.ayahNumber);
-          const hasTimestamp = ayah.startMs !== null;
 
           return (
             <div
@@ -243,48 +272,55 @@ export const SurahDetailView: React.FC<SurahDetailViewProps> = ({
                 ayahRefs.current[ayah.ayahNumber] = el;
               }}
               onClick={() => handleAyahClick(ayah)}
-              className={`group relative rounded-2xl p-4 sm:p-6 transition-all duration-300 border cursor-pointer ${
+              className={`px-5 sm:px-8 py-6 transition-colors cursor-pointer ${
                 isActive
-                  ? 'bg-[#0d3b2c] border-[#d4af37] shadow-xl shadow-[#d4af37]/20 ring-1 ring-[#d4af37]'
-                  : 'bg-[#061d15]/80 hover:bg-[#08261c] border-[#d4af37]/20 hover:border-[#d4af37]/50'
+                  ? 'bg-[var(--accent-primary-soft)]'
+                  : 'hover:bg-[var(--bg-surface-hover)]/60'
               }`}
             >
-              {/* Ayah Top Control Strip */}
-              <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#d4af37]/10">
-                <div className="flex items-center gap-2">
-                  <span className="w-8 h-8 rounded-xl bg-[#041510] border border-[#d4af37]/30 text-xs font-bold text-[#d4af37] flex items-center justify-center font-mono">
-                    {ayah.ayahNumber}
+              <div className="flex items-center justify-between gap-3 mb-4">
+                <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] tabular-nums">
+                  <span className="font-bold text-[var(--text-accent)]">
+                    {surah.number}:{ayah.ayahNumber}
                   </span>
-                  
                   {isActive && (
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#d4af37] text-[#041510] font-bold flex items-center gap-1 animate-pulse">
-                      <Volume2 className="w-3 h-3" /> Tilovat qilinmoqda
-                    </span>
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-semibold text-[var(--text-accent)] inline-flex items-center gap-1">
+                        <Volume2 className="w-3.5 h-3.5" />
+                        Tilovat qilinmoqda
+                      </span>
+                    </>
                   )}
-
-                  {ayah.timestampStatus === 'verified' && (
-                    <span className="hidden sm:inline-flex text-[10px] text-emerald-400 items-center gap-1">
-                      <Sparkles className="w-3 h-3" /> Sinxronlangan
-                    </span>
+                  {ayah.timestampStatus === 'verified' && !isActive && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-[var(--state-success)]">Sinxronlangan</span>
+                    </>
                   )}
                 </div>
 
-                {/* Actions: Bookmark, Copy, Play */}
-                <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                <div
+                  className="flex items-center gap-1"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   <button
+                    type="button"
                     onClick={() => handleCopy(ayah)}
-                    className="p-1.5 rounded-lg text-[#8fa89e] hover:text-[#d4af37] hover:bg-[#041510] transition-colors"
-                    title="Nusxa olish"
+                    aria-label="Nusxa olish"
+                    className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-muted)] transition-colors"
                   >
                     {copiedAyah === ayah.ayahNumber ? (
-                      <Check className="w-4 h-4 text-emerald-400" />
+                      <Check className="w-4 h-4 text-[var(--state-success)]" />
                     ) : (
                       <Copy className="w-4 h-4" />
                     )}
                   </button>
 
                   <button
+                    type="button"
                     onClick={() => {
+                      triggerHaptic('light');
                       toggleBookmark({
                         surahNumber: surah.number,
                         ayahNumber: ayah.ayahNumber,
@@ -293,46 +329,46 @@ export const SurahDetailView: React.FC<SurahDetailViewProps> = ({
                         textUzbek: ayah.textUzbek,
                         timestampMs: ayah.startMs || 0,
                       });
-                      // force re-render
                       setAyahs([...ayahs]);
                     }}
-                    className="p-1.5 rounded-lg text-[#8fa89e] hover:text-[#d4af37] hover:bg-[#041510] transition-colors"
-                    title="Sevimlilarga qo'shish"
+                    aria-label="Sevimlilarga qo'shish"
+                    className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[var(--text-accent)] hover:bg-[var(--bg-surface-muted)] transition-colors"
                   >
                     <Bookmark
-                      className={`w-4 h-4 ${bookmarked ? 'fill-[#d4af37] text-[#d4af37]' : ''}`}
+                      className={`w-4 h-4 ${
+                        bookmarked
+                          ? 'fill-[var(--accent-primary)] text-[var(--accent-primary)]'
+                          : ''
+                      }`}
                     />
                   </button>
                 </div>
               </div>
 
-              {/* Arabic Quranic Text */}
               <p
-                className={`${fontClass} ${fontSizeClass} text-[#f8f6f0] leading-loose text-right dir-rtl my-2 font-normal select-text`}
+                className={`${fontClass} ${fontSizeClass} text-[var(--text-primary)] text-right dir-rtl select-text mb-4`}
               >
                 {ayah.textArabic}
-                <span className="inline-block mx-2 text-[#d4af37] font-sans text-sm align-middle font-bold">
+                <span className="inline-block mx-2 font-sans text-sm text-[var(--text-accent)] align-middle tabular-nums">
                   ﴿{ayah.ayahNumber}﴾
                 </span>
               </p>
 
-              {/* Transliteration (if enabled) */}
               {showTransliteration && ayah.transliteration && (
-                <p className="text-xs text-[#d4af37]/80 italic mt-2 font-sans select-text">
+                <p className="text-xs sm:text-sm italic text-[var(--text-accent)] mb-2 select-text">
                   {ayah.transliteration}
                 </p>
               )}
 
-              {/* Uzbek Translation (if enabled) */}
               {showTranslation && ayah.textUzbek && (
-                <p className="text-xs sm:text-sm text-[#8fa89e] mt-2 font-sans leading-relaxed select-text">
+                <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] leading-[1.75] max-w-2xl select-text">
                   {ayah.textUzbek}
                 </p>
               )}
             </div>
           );
         })}
-      </div>
+      </SurfaceCard>
     </div>
   );
 };

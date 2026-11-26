@@ -1,22 +1,57 @@
 <!doctype html>
-<html lang="en">
+<html lang="uz" data-theme="emerald-dark" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Odiljon Qori Qur'on — Quran Recitations & Reading</title>
-    <meta name="description" content="Explore and listen to the complete 114 Surahs recited by Odiljon Qori with synchronized Ayah highlighting, authentic Arabic text, dark luxury theme, and admin tools." />
-    <meta property="og:title" content="Odiljon Qori Qur'on — Quran Recitations & Reading" />
-    <meta property="og:description" content="Explore and listen to the complete 114 Surahs recited by Odiljon Qori with synchronized Ayah highlighting, authentic Arabic text, dark luxury theme, and admin tools." />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Odiljon Qori Qur'on — The Ultimate Quran Experience</title>
+    <meta
+      name="description"
+      content="ODILJON QORI — 114 ta sura, Usmoniy xatdagi asl Qur'oni Karim matni, oyatma-oyat audio sinxronizatsiya va zamonaviy islomiy mutolaa ekotizimi."
+    />
+    <meta property="og:title" content="Odiljon Qori Qur'on — The Ultimate Quran Experience" />
+    <meta
+      property="og:description"
+      content="ODILJON QORI — 114 ta sura, Usmoniy xatdagi asl Qur'oni Karim matni, oyatma-oyat audio sinxronizatsiya va zamonaviy islomiy mutolaa ekotizimi."
+    />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#041510" />
+    <meta name="theme-color" content="#071A16" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Amiri+Quran&family=Amiri:ital,wght@0,400;0,700;1,400&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Scheherazade+New:wght@400;600;700&display=swap" rel="stylesheet" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Amiri+Quran&family=Amiri:ital,wght@0,400;0,700;1,400&family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Manrope:wght@400;500;600;700;800&family=Noto+Naskh+Arabic:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Scheherazade+New:wght@400;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <!-- Zero-flash synchronous theme pre-hydration -->
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('odiljon_theme_mode') || localStorage.getItem('odiljon_theme') || 'emerald-dark';
+          if (saved === 'dark') saved = 'emerald-dark';
+          if (saved === 'light') saved = 'ivory-light';
+          var resolved = saved;
+          if (saved === 'auto') {
+            resolved = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+              ? 'ivory-light'
+              : 'emerald-dark';
+          }
+          var root = document.documentElement;
+          root.setAttribute('data-theme', resolved);
+          if (resolved === 'ivory-light') {
+            root.classList.remove('dark');
+            root.style.backgroundColor = '#F3EFE4';
+            root.style.colorScheme = 'light';
+          } else {
+            root.classList.add('dark');
+            root.style.backgroundColor = resolved === 'oled-dark' ? '#000000' : '#071A16';
+            root.style.colorScheme = 'dark';
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

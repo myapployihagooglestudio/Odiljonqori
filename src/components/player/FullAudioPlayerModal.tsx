@@ -1,27 +1,30 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * ODILJON QORI QUR'ON - Fullscreen Audio Player Modal
+ * ODILJON QORI — Expanded Fullscreen Audio Player & Ayah Sync Deck
  */
 
-import React, { useState } from 'react';
-import { 
-  X, 
-  Play, 
-  Pause, 
-  SkipBack, 
-  SkipForward, 
-  RotateCcw, 
-  RotateCw, 
-  Repeat, 
-  Repeat1, 
-  Volume2, 
-  ListMusic, 
-  Sparkles,
-  Bookmark
+import React, { useState, useEffect } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
+import {
+  X,
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward,
+  RotateCcw,
+  RotateCw,
+  Repeat,
+  Repeat1,
+  ListMusic,
+  Bookmark,
+  CheckCircle2,
+  Clock,
 } from 'lucide-react';
 import { useAudio } from '../../context/AudioContext';
 import { toggleBookmark, isAyahBookmarked } from '../../services/storageService';
+import { BRAND_ASSETS } from '../../design-system/tokens';
+import { MOTION_EASE, triggerHaptic } from '../../design-system/motion';
 
 export const FullAudioPlayerModal: React.FC = () => {
   const {
@@ -34,6 +37,7 @@ export const FullAudioPlayerModal: React.FC = () => {
     playbackSpeed,
     repeatMode,
     isPlayerModalOpen,
+    hasAudio,
     togglePlay,
     seekTo,
     seekToAyah,
@@ -47,10 +51,16 @@ export const FullAudioPlayerModal: React.FC = () => {
 
   const [showAyahList, setShowAyahList] = useState(false);
   const [speedDropdownOpen, setSpeedDropdownOpen] = useState(false);
+  const [, forceUpdate] = useState(0);
 
-  if (!isPlayerModalOpen || !currentSurah) {
-    return null;
-  }
+  useEffect(() => {
+    if (!isPlayerModalOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPlayerModalOpen(false);
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [isPlayerModalOpen, setPlayerModalOpen]);
 
   const formatTime = (secs: number) => {
     if (isNaN(secs) || secs < 0) return '0:00';
@@ -59,278 +69,321 @@ export const FullAudioPlayerModal: React.FC = () => {
     return `${m}:${s < 10 ? '0' : ''}${s}`;
   };
 
-  const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
   const speeds = [0.75, 1, 1.25, 1.5, 2];
 
   const cycleRepeat = () => {
+    triggerHaptic('light');
     if (repeatMode === 'off') setRepeatMode('playlist');
     else if (repeatMode === 'playlist') setRepeatMode('surah');
     else setRepeatMode('off');
   };
 
-  const activeAyah = currentAyahs.find((a) => a.ayahNumber === activeAyahNumber) || currentAyahs[0];
+  const activeAyah =
+    currentAyahs.find((a) => a.ayahNumber === activeAyahNumber) || currentAyahs[0];
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#030d0a]/95 backdrop-blur-2xl text-[#f8f6f0] flex flex-col justify-between overflow-y-auto p-4 sm:p-6 lg:p-8 animate-fadeIn">
-      
-      {/* Top Header */}
-      <div className="flex items-center justify-between max-w-2xl mx-auto w-full">
-        <button
-          onClick={() => setPlayerModalOpen(false)}
-          className="p-2.5 rounded-full bg-[#061d15] border border-[#d4af37]/30 text-[#8fa89e] hover:text-[#f8f6f0] hover:border-[#d4af37] transition-all"
+    <AnimatePresence>
+      {isPlayerModalOpen && currentSurah && (
+        <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-label="To'liq audio pleyer"
+          initial={{ opacity: 0, y: 24 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: 24 }}
+          transition={{ duration: 0.24, ease: MOTION_EASE.expoOut }}
+          className="fixed inset-0 z-50 bg-[var(--bg-canvas)]/96 backdrop-blur-2xl text-[var(--text-primary)] flex flex-col justify-between overflow-y-auto p-4 sm:p-6 lg:p-8"
         >
-          <X className="w-5 h-5" />
-        </button>
+          {/* Top Bar */}
+          <div className="flex items-center justify-between max-w-3xl mx-auto w-full gap-4">
+            <button
+              type="button"
+              onClick={() => setPlayerModalOpen(false)}
+              aria-label="Pleyerni yopish"
+              className="min-w-[44px] min-h-[44px] rounded-xl surface-card flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] tactile-press"
+            >
+              <X className="w-5 h-5" />
+            </button>
 
-        <div className="text-center">
-          <span className="text-[11px] font-mono uppercase tracking-widest text-[#d4af37]">
-            Tinglanmoqda • Odiljon Qori
-          </span>
-          <h2 className="text-base sm:text-lg font-bold text-[#f8f6f0]">
-            {currentSurah.number}. {currentSurah.nameUzbek}
-          </h2>
-        </div>
-
-        <button
-          onClick={() => setShowAyahList(!showAyahList)}
-          className={`p-2.5 rounded-full border transition-all ${
-            showAyahList
-              ? 'bg-[#d4af37] text-[#041510] border-[#d4af37]'
-              : 'bg-[#061d15] border-[#d4af37]/30 text-[#8fa89e] hover:text-[#f8f6f0]'
-          }`}
-          title="Oyatlar ro'yxati"
-        >
-          <ListMusic className="w-5 h-5" />
-        </button>
-      </div>
-
-      {/* Main Center Content */}
-      <div className="max-w-2xl mx-auto w-full py-6 flex-1 flex flex-col justify-center items-center">
-        
-        {!showAyahList ? (
-          <>
-            {/* Visualizer Calligraphy Emblem */}
-            <div className="relative my-4 flex items-center justify-center">
-              {/* Outer Golden Glow */}
-              <div className={`w-56 h-56 sm:w-64 sm:h-64 rounded-full bg-gradient-to-tr from-[#d4af37]/20 via-[#124e3b]/30 to-[#d4af37]/10 absolute filter blur-xl ${isPlaying ? 'animate-subtle-pulse' : ''}`} />
-              
-              {/* Sacred Medallion Circle */}
-              <div className="relative w-52 h-52 sm:w-60 sm:h-60 rounded-full bg-gradient-to-b from-[#0a2f24] to-[#041510] border-2 border-[#d4af37]/50 shadow-2xl flex flex-col items-center justify-center p-6 text-center">
-                <div className="w-40 h-40 rounded-full border border-[#d4af37]/20 flex flex-col items-center justify-center bg-[#061d15]/80 p-4">
-                  <span className="text-3xl sm:text-4xl font-arabic text-[#d4af37] leading-relaxed drop-shadow">
-                    {currentSurah.nameArabic}
-                  </span>
-                  <span className="text-xs text-[#8fa89e] mt-1">
-                    {currentSurah.nameMeaning}
-                  </span>
-                </div>
-              </div>
+            <div className="text-center min-w-0">
+              <p className="text-xs text-[var(--text-accent)] font-medium">
+                Odiljon Qori · {hasAudio ? 'Oqimli ijro (Streaming)' : 'Audio fayl kutilmoqda'}
+              </p>
+              <h2 className="text-base sm:text-lg font-bold text-[var(--text-primary)] truncate">
+                {currentSurah.number}. {currentSurah.nameUzbek}
+              </h2>
             </div>
 
-            {/* Live Synchronized Active Ayah Card */}
-            {activeAyah && (
-              <div className="w-full mt-4 p-4 rounded-2xl bg-[#061d15]/90 border border-[#d4af37]/30 shadow-lg text-center transition-all">
-                <div className="flex items-center justify-center gap-2 mb-2">
-                  <span className="text-xs px-2.5 py-0.5 rounded-full bg-[#d4af37]/20 text-[#d4af37] border border-[#d4af37]/30 font-semibold">
-                    {activeAyah.ayahNumber}-oyat
-                  </span>
-                  {activeAyah.timestampStatus === 'verified' && (
-                    <span className="text-[10px] text-emerald-400 flex items-center gap-1">
-                      <Sparkles className="w-3 h-3" /> Sinxronlashtirilgan
+            <button
+              type="button"
+              onClick={() => setShowAyahList((prev) => !prev)}
+              aria-label="Oyatlar navbati"
+              aria-pressed={showAyahList}
+              className={`min-w-[44px] min-h-[44px] rounded-xl border flex items-center justify-center transition-colors tactile-press ${
+                showAyahList
+                  ? 'bg-[var(--accent-primary)] text-[var(--text-on-accent)] border-transparent'
+                  : 'surface-card text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <ListMusic className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Center Presentation or Interactive Ayah Queue */}
+          <div className="max-w-3xl mx-auto w-full py-6 flex-1 flex flex-col justify-center items-center">
+            {!showAyahList ? (
+              <div className="w-full flex flex-col items-center gap-6">
+                {/* Album-style Qari Presentation */}
+                <div className="relative w-52 h-52 sm:w-64 sm:h-64 rounded-3xl overflow-hidden border border-[var(--border-default)] shadow-2xl">
+                  <img
+                    src={BRAND_ASSETS.qariEmblem}
+                    alt="Odiljon Qori Qur'on tilovati"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent flex flex-col items-center justify-end p-5 text-center">
+                    <span className="font-arabic-uthmani text-3xl sm:text-4xl text-[#F3EFE4] leading-snug">
+                      {currentSurah.nameArabic}
                     </span>
-                  )}
+                    <span className="text-xs text-[#D3B477] mt-1">
+                      {currentSurah.nameMeaning}
+                    </span>
+                  </div>
                 </div>
 
-                <p className="font-arabic text-xl sm:text-2xl text-[#f8f6f0] leading-loose mb-2 dir-rtl">
-                  {activeAyah.textArabic}
-                </p>
+                {/* Live Synchronized Active Ayah Display */}
+                {activeAyah && (
+                  <div className="w-full surface-card rounded-2xl p-5 sm:p-6 text-center space-y-3">
+                    <div className="flex items-center justify-center gap-2 text-xs text-[var(--text-muted)] tabular-nums">
+                      <span className="font-semibold text-[var(--text-accent)]">
+                        {currentSurah.number}:{activeAyah.ayahNumber}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      {activeAyah.timestampStatus === 'verified' ? (
+                        <span className="inline-flex items-center gap-1 text-[var(--state-success)]">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Sinxronlashtirilgan
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="w-3.5 h-3.5" />
+                          Vaqt belgisi kutilmoqda
+                        </span>
+                      )}
+                    </div>
 
-                {activeAyah.textUzbek && (
-                  <p className="text-xs sm:text-sm text-[#8fa89e] font-sans">
-                    {activeAyah.textUzbek}
-                  </p>
+                    <p className="font-arabic-uthmani text-2xl sm:text-3xl text-[var(--text-primary)] leading-[2.2]">
+                      {activeAyah.textArabic}
+                    </p>
+
+                    {activeAyah.textUzbek && (
+                      <p className="text-sm text-[var(--text-secondary)] max-w-2xl mx-auto leading-relaxed">
+                        {activeAyah.textUzbek}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </>
-        ) : (
-          /* Interactive Ayahs Quick-Seek Drawer */
-          <div className="w-full h-80 sm:h-96 overflow-y-auto space-y-2 p-3 bg-[#061d15]/80 border border-[#d4af37]/30 rounded-2xl">
-            <div className="sticky top-0 bg-[#061d15] pb-2 border-b border-[#d4af37]/20 mb-2 flex items-center justify-between">
-              <span className="text-xs font-bold text-[#d4af37]">
-                Oyatlar ({currentAyahs.length} ta)
-              </span>
-              <span className="text-[11px] text-[#8fa89e]">
-                Oyat ustiga bosing — audio o'sha joydan boshlanadi
-              </span>
-            </div>
-
-            {currentAyahs.map((ayah) => {
-              const isActive = activeAyahNumber === ayah.ayahNumber;
-              const bookmarked = isAyahBookmarked(currentSurah.number, ayah.ayahNumber);
-              return (
-                <div
-                  key={ayah.id}
-                  onClick={() => seekToAyah(ayah.ayahNumber)}
-                  className={`p-3 rounded-xl cursor-pointer transition-all border flex items-start justify-between gap-3 ${
-                    isActive
-                      ? 'bg-[#124e3b]/50 border-[#d4af37] shadow-md'
-                      : 'bg-[#041510]/50 border-transparent hover:border-[#d4af37]/30 hover:bg-[#07241c]'
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="w-6 h-6 rounded-full bg-[#d4af37]/20 text-[#d4af37] text-xs flex items-center justify-center font-bold flex-shrink-0">
-                      {ayah.ayahNumber}
-                    </span>
-                    <p className="font-arabic text-sm text-[#f8f6f0] truncate max-w-xs sm:max-w-md">
-                      {ayah.textArabic}
-                    </p>
-                  </div>
-
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggleBookmark({
-                        surahNumber: currentSurah.number,
-                        ayahNumber: ayah.ayahNumber,
-                        surahName: currentSurah.nameUzbek,
-                        textArabic: ayah.textArabic,
-                        textUzbek: ayah.textUzbek,
-                        timestampMs: ayah.startMs || 0,
-                      });
-                    }}
-                    className="p-1 text-[#8fa89e] hover:text-[#d4af37]"
-                  >
-                    <Bookmark className={`w-4 h-4 ${bookmarked ? 'fill-[#d4af37] text-[#d4af37]' : ''}`} />
-                  </button>
+            ) : (
+              <div className="w-full h-[360px] sm:h-[420px] surface-card rounded-2xl overflow-hidden flex flex-col">
+                <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between text-xs">
+                  <span className="font-bold text-[var(--text-primary)] tabular-nums">
+                    Oyatlar ro'yxati ({currentAyahs.length})
+                  </span>
+                  <span className="text-[var(--text-muted)]">
+                    O'tish uchun oyat ustiga bosing
+                  </span>
                 </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
 
-      {/* Bottom Controls Deck */}
-      <div className="max-w-2xl mx-auto w-full pt-4 border-t border-[#d4af37]/20 space-y-4">
-        
-        {/* Scrubber & Time */}
-        <div className="space-y-1">
-          <input
-            type="range"
-            min="0"
-            max={duration || 100}
-            step="0.1"
-            value={currentTime}
-            onChange={(e) => seekTo(parseFloat(e.target.value))}
-            className="w-full h-1.5 bg-[#0a2f24] rounded-lg appearance-none cursor-pointer gold-slider"
-          />
-          <div className="flex items-center justify-between text-xs font-mono text-[#8fa89e]">
-            <span>{formatTime(currentTime)}</span>
-            <span>{formatTime(duration)}</span>
-          </div>
-        </div>
+                <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-subtle)]">
+                  {currentAyahs.map((ayah) => {
+                    const isActive = activeAyahNumber === ayah.ayahNumber;
+                    const bookmarked = isAyahBookmarked(currentSurah.number, ayah.ayahNumber);
+                    return (
+                      <div
+                        key={ayah.id}
+                        onClick={() => seekToAyah(ayah.ayahNumber)}
+                        className={`px-5 py-3.5 cursor-pointer transition-colors flex items-center justify-between gap-4 ${
+                          isActive
+                            ? 'bg-[var(--accent-primary-soft)]'
+                            : 'hover:bg-[var(--bg-surface-hover)]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <span className="w-7 h-7 rounded-lg bg-[var(--bg-surface-muted)] text-[var(--text-accent)] text-xs font-bold tabular-nums flex items-center justify-center shrink-0">
+                            {ayah.ayahNumber}
+                          </span>
+                          <p className="font-arabic-uthmani text-lg text-[var(--text-primary)] truncate">
+                            {ayah.textArabic}
+                          </p>
+                        </div>
 
-        {/* Master Action Buttons */}
-        <div className="flex items-center justify-between">
-          
-          {/* Speed Selector */}
-          <div className="relative">
-            <button
-              onClick={() => setSpeedDropdownOpen(!speedDropdownOpen)}
-              className="px-2.5 py-1.5 rounded-lg bg-[#061d15] border border-[#d4af37]/30 text-xs text-[#d4af37] font-semibold hover:border-[#d4af37] transition-colors"
-            >
-              {playbackSpeed}x
-            </button>
-            {speedDropdownOpen && (
-              <div className="absolute bottom-full mb-2 left-0 bg-[#061d15] border border-[#d4af37]/40 rounded-xl p-1 shadow-xl flex flex-col gap-1 z-10">
-                {speeds.map((s) => (
-                  <button
-                    key={s}
-                    onClick={() => {
-                      setPlaybackSpeed(s);
-                      setSpeedDropdownOpen(false);
-                    }}
-                    className={`px-3 py-1 text-xs rounded-lg transition-colors ${
-                      playbackSpeed === s
-                        ? 'bg-[#d4af37] text-[#041510] font-bold'
-                        : 'text-[#8fa89e] hover:text-[#f8f6f0] hover:bg-[#0a2f24]'
-                    }`}
-                  >
-                    {s}x
-                  </button>
-                ))}
+                        <button
+                          type="button"
+                          aria-label="Xatcho'pga saqlash"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleBookmark({
+                              surahNumber: currentSurah.number,
+                              ayahNumber: ayah.ayahNumber,
+                              surahName: currentSurah.nameUzbek,
+                              textArabic: ayah.textArabic,
+                              textUzbek: ayah.textUzbek,
+                              timestampMs: ayah.startMs || 0,
+                            });
+                            forceUpdate((n) => n + 1);
+                          }}
+                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-[var(--text-muted)] hover:text-[var(--text-accent)]"
+                        >
+                          <Bookmark
+                            className={`w-4 h-4 ${
+                              bookmarked ? 'fill-[var(--accent-primary)] text-[var(--accent-primary)]' : ''
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
 
-          {/* Core Transport Buttons */}
-          <div className="flex items-center gap-2 sm:gap-4">
-            
-            {/* -10s */}
-            <button
-              onClick={() => skipTime(-10)}
-              className="p-2.5 text-[#8fa89e] hover:text-[#f8f6f0] hover:bg-[#061d15] rounded-full transition-colors"
-              title="10 soniya orqaga"
-            >
-              <RotateCcw className="w-5 h-5" />
-            </button>
+          {/* Bottom Transport Controls Deck */}
+          <div className="max-w-3xl mx-auto w-full pt-5 border-t border-[var(--border-subtle)] space-y-5">
+            <div className="space-y-1.5">
+              <input
+                type="range"
+                aria-label="Audio ijro vaqti"
+                min="0"
+                max={duration || 100}
+                step="0.1"
+                value={currentTime}
+                onChange={(e) => seekTo(parseFloat(e.target.value))}
+                className="w-full h-1.5 bg-[var(--border-subtle)] rounded-lg appearance-none cursor-pointer gold-slider"
+              />
+              <div className="flex items-center justify-between text-xs font-mono tabular-nums text-[var(--text-muted)]">
+                <span>{formatTime(currentTime)}</span>
+                <span>{formatTime(duration)}</span>
+              </div>
+            </div>
 
-            {/* Previous Surah */}
-            <button
-              onClick={playPrevious}
-              className="p-2.5 text-[#8fa89e] hover:text-[#f8f6f0] hover:bg-[#061d15] rounded-full transition-colors"
-              title="Oldingi sura"
-            >
-              <SkipBack className="w-5 h-5" />
-            </button>
+            <div className="flex items-center justify-between gap-2">
+              {/* Speed Selector */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setSpeedDropdownOpen((prev) => !prev)}
+                  className="min-w-[52px] min-h-[42px] px-3 rounded-xl surface-card text-xs font-bold tabular-nums text-[var(--text-accent)] hover:border-[var(--border-strong)] transition-colors"
+                >
+                  {playbackSpeed}x
+                </button>
+                {speedDropdownOpen && (
+                  <div className="absolute bottom-full mb-2 left-0 surface-elevated rounded-xl p-1.5 flex flex-col gap-1 z-20 min-w-[72px]">
+                    {speeds.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => {
+                          setPlaybackSpeed(s);
+                          setSpeedDropdownOpen(false);
+                        }}
+                        className={`px-3 py-1.5 text-xs font-semibold tabular-nums rounded-lg transition-colors ${
+                          playbackSpeed === s
+                            ? 'bg-[var(--accent-primary)] text-[var(--text-on-accent)]'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]'
+                        }`}
+                      >
+                        {s}x
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
 
-            {/* Play / Pause Giant Button */}
-            <button
-              onClick={togglePlay}
-              className="w-14 h-14 rounded-full bg-gradient-to-tr from-[#d4af37] via-[#f3e5ab] to-[#b8952b] text-[#041510] flex items-center justify-center hover:scale-105 active:scale-95 transition-transform shadow-xl shadow-[#d4af37]/30"
-            >
-              {isPlaying ? (
-                <Pause className="w-7 h-7 fill-current" />
-              ) : (
-                <Play className="w-7 h-7 fill-current ml-1" />
-              )}
-            </button>
+              {/* Core Transport Controls */}
+              <div className="flex items-center gap-2 sm:gap-4">
+                <button
+                  type="button"
+                  onClick={() => skipTime(-10)}
+                  aria-label="10 soniya orqaga"
+                  className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+                >
+                  <RotateCcw className="w-5 h-5" />
+                </button>
 
-            {/* Next Surah */}
-            <button
-              onClick={playNext}
-              className="p-2.5 text-[#8fa89e] hover:text-[#f8f6f0] hover:bg-[#061d15] rounded-full transition-colors"
-              title="Keyingi sura"
-            >
-              <SkipForward className="w-5 h-5" />
-            </button>
+                <button
+                  type="button"
+                  onClick={playPrevious}
+                  aria-label="Oldingi sura"
+                  className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+                >
+                  <SkipBack className="w-5 h-5" />
+                </button>
 
-            {/* +10s */}
-            <button
-              onClick={() => skipTime(10)}
-              className="p-2.5 text-[#8fa89e] hover:text-[#f8f6f0] hover:bg-[#061d15] rounded-full transition-colors"
-              title="10 soniya oldinga"
-            >
-              <RotateCw className="w-5 h-5" />
-            </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('medium');
+                    togglePlay();
+                  }}
+                  aria-label={isPlaying ? "To'xtatish" : 'Tinglash'}
+                  className="w-14 h-14 rounded-full bg-[var(--accent-primary)] text-[var(--text-on-accent)] flex items-center justify-center hover:opacity-92 tactile-press shadow-[var(--shadow-ambient-gold)]"
+                >
+                  {isPlaying ? (
+                    <Pause className="w-6 h-6 fill-current" />
+                  ) : (
+                    <Play className="w-6 h-6 fill-current ml-0.5" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={playNext}
+                  aria-label="Keyingi sura"
+                  className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+                >
+                  <SkipForward className="w-5 h-5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => skipTime(10)}
+                  aria-label="10 soniya oldinga"
+                  className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+                >
+                  <RotateCw className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Repeat Mode */}
+              <button
+                type="button"
+                onClick={cycleRepeat}
+                aria-label="Takrorlash rejimi"
+                title={
+                  repeatMode === 'off'
+                    ? "Takrorlash: O'chirilgan"
+                    : repeatMode === 'surah'
+                    ? 'Takrorlash: Surani takrorlash'
+                    : 'Takrorlash: Ketma-ket tinglash'
+                }
+                className={`min-w-[44px] min-h-[44px] rounded-xl border flex items-center justify-center transition-colors ${
+                  repeatMode !== 'off'
+                    ? 'bg-[var(--accent-primary-soft)] border-[var(--border-strong)] text-[var(--text-accent)]'
+                    : 'surface-card text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {repeatMode === 'surah' ? (
+                  <Repeat1 className="w-5 h-5" />
+                ) : (
+                  <Repeat className="w-5 h-5" />
+                )}
+              </button>
+            </div>
           </div>
-
-          {/* Repeat Mode */}
-          <button
-            onClick={cycleRepeat}
-            className={`p-2.5 rounded-lg border transition-colors ${
-              repeatMode !== 'off'
-                ? 'bg-[#d4af37]/20 border-[#d4af37] text-[#d4af37]'
-                : 'bg-[#061d15] border-[#d4af37]/30 text-[#8fa89e] hover:text-[#f8f6f0]'
-            }`}
-            title={`Takrorlash: ${
-              repeatMode === 'off' ? 'O\'chirilgan' : repeatMode === 'surah' ? 'Surani takrorlash' : 'Pleylistni takrorlash'
-            }`}
-          >
-            {repeatMode === 'surah' ? <Repeat1 className="w-5 h-5" /> : <Repeat className="w-5 h-5" />}
-          </button>
-        </div>
-      </div>
-    </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 };
