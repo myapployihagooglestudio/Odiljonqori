@@ -26,7 +26,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({ activeTab, setActiveTab })
     { id: 'quran', label: "Qur'on", icon: BookOpen, match: ['quran', 'surah_detail', 'reader'] },
     { id: 'audio', label: 'Tilovat', icon: Headphones, match: ['audio'] },
     { id: 'hub', label: 'Ibodat', icon: Compass, match: ['hub'] },
-    { id: 'favorites', label: 'Kabinet', icon: User, match: ['favorites', 'history', 'settings', 'admin'] },
+    { id: 'profile', label: 'Kabinet', icon: User, match: ['profile', 'favorites', 'history', 'settings', 'admin'] },
   ];
 
   return (

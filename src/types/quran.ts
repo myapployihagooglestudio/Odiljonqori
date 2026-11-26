@@ -1,7 +1,7 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * ODILJON QORI QUR'ON - Data Types
+ * ODILJON QORI QUR'ON - Domain Data Types
  */
 
 export type RevelationType = 'Makkah' | 'Madinah';
@@ -13,7 +13,7 @@ export type ContentStatus = 'missing' | 'uploaded_unverified' | 'verified' | 'pu
 export type TimestampStatus = 'missing' | 'unverified' | 'verified';
 
 export interface Ayah {
-  id: string; // e.g., "1", "2"
+  id: string; // e.g., "1-1"
   surahNumber: number;
   ayahNumber: number;
   textArabic: string; // Authentic Uthmani script
@@ -25,6 +25,7 @@ export interface Ayah {
   endMs: number | null; // Timestamp end in milliseconds
   timestampStatus: TimestampStatus;
   isSajdah?: boolean;
+  textSource?: string;
 }
 
 export interface Surah {
@@ -39,14 +40,15 @@ export interface Surah {
   ayahCount: number;
   juzNumbers: number[];
   startPage: number;
-  
+
   // Audio details
   audioStatus: AudioStatus;
   audioUrl?: string | null;
   audioDurationSeconds?: number | null;
   audioStoragePath?: string | null;
   audioFileSizeBytes?: number | null;
-  
+  qariId?: string;
+
   // Publishing & Verification status
   isPublished: boolean;
   contentStatus: ContentStatus;
@@ -100,4 +102,80 @@ export interface VersionSnapshot {
   note: string;
 }
 
-export type RepeatMode = 'off' | 'surah' | 'playlist';
+export type RepeatMode = 'off' | 'ayah' | 'surah' | 'playlist';
+
+export interface QariProfile {
+  id: string;
+  name: string;
+  riwayah: string;
+  country: string;
+  bio: string;
+  isPrimary: boolean;
+  updatedAt: string;
+}
+
+export type CalculationMethodId = 'uzbekistan' | 'mwl' | 'karachi' | 'isna' | 'umm_al_qura';
+export type MadhhabId = 'hanafi' | 'shafii';
+
+export interface PrayerTimesSchedule {
+  fajr: string;
+  sunrise: string;
+  dhuhr: string;
+  asr: string;
+  maghrib: string;
+  isha: string;
+}
+
+export interface PrayerTimeOverride {
+  cityId: string;
+  cityName: string;
+  dateKey?: string; // Optional YYYY-MM-DD; empty means standing city override
+  times: PrayerTimesSchedule;
+  note: string;
+  sourceLabel: string;
+  protectedByAdmin: true;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface EducationLesson {
+  id: string;
+  category: 'tajwid' | 'hifz' | 'makharij';
+  title: string;
+  arabicTitle: string;
+  letters?: string;
+  summary: string;
+  exampleArabic: string;
+  exampleNote: string;
+  isPublished: boolean;
+  updatedAt: string;
+}
+
+export type HifzStatus = 'none' | 'in_progress' | 'review' | 'memorized';
+
+export interface HifzSurahRecord {
+  surahNumber: number;
+  status: HifzStatus;
+  memorizedAyahs: number; // 0..surah.ayahCount
+  reviewStage: number; // 0..5 -> spaced repetition interval index (1d, 3d, 7d, 14d, 30d, 60d)
+  lastReviewedAt: number | null;
+  nextReviewAt: number | null;
+  notes?: string;
+}
+
+export interface HifzPlanConfig {
+  dailyAyahGoal: number;
+  targetSurahNumbers: number[];
+  reminderTime: string; // e.g. "06:30"
+  remindersEnabled: boolean;
+  todayMemorizedAyahs: number;
+  todayDateKey: string;
+}
+
+export interface NotificationPreferences {
+  prayerReminders: boolean;
+  hifzReviewReminder: boolean;
+  dailyWirdReminder: boolean;
+  reminderTime: string;
+  quietHoursEnabled: boolean;
+}

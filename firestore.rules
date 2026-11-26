@@ -1,51 +1,49 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
+
     // Global Safety Net: default deny all
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Helper functions
     function isSignedIn() {
       return request.auth != null;
     }
 
-    // Fixed single permanent administrator UID
-    function isPermanentAdminUid() {
-      return isSignedIn() && request.auth.uid == 'odiljon-qori-permanent-admin';
-    }
-
-    // Admin authorization check: strictly verifies the single permanent administrator identity
-    // (uid == 'odiljon-qori-permanent-admin') and active administrator status.
-    // All email-based and multi-admin authorization has been completely removed.
+    // Verified single permanent owner authorization:
+    // 1. Trusted custom claims set exclusively by Firebase Admin SDK (role == 'admin' && isPermanentAdmin == true)
+    // 2. Active server-bound owner record at /admins/{uid} (isPermanentOwner == true && isActive == true)
+    // Client self-promotion is impossible because /admins/{adminId} denies all client writes.
     function isAdmin() {
-      return isPermanentAdminUid() && (
-        request.auth.token.get('isPermanentAdmin', false) == true ||
+      return isSignedIn() && (
         (
-          exists(/databases/$(database)/documents/admins/odiljon-qori-permanent-admin) &&
-          get(/databases/$(database)/documents/admins/odiljon-qori-permanent-admin).data.isActive == true &&
-          get(/databases/$(database)/documents/admins/odiljon-qori-permanent-admin).data.role == 'admin'
+          request.auth.token.get('role', '') == 'admin' &&
+          request.auth.token.get('isPermanentAdmin', false) == true
+        ) || (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.isActive == true &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'admin' &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.isPermanentOwner == true
         )
       );
     }
 
-    // Single permanent administrator record:
-    // Only the single document 'odiljon-qori-permanent-admin' can exist.
-    // Creating any additional admin account (adminId != 'odiljon-qori-permanent-admin') is strictly forbidden.
+    // Single permanent owner registry:
+    // Readable only by the matching authenticated user; all writes are strictly server-only (Firebase Admin SDK).
     match /admins/{adminId} {
-      allow get: if isPermanentAdminUid() && adminId == 'odiljon-qori-permanent-admin';
+      allow get: if isSignedIn() && request.auth.uid == adminId;
       allow list: if false;
-      allow create, update: if isPermanentAdminUid()
-        && adminId == 'odiljon-qori-permanent-admin'
-        && request.resource.data.uid == 'odiljon-qori-permanent-admin'
-        && request.resource.data.role == 'admin'
-        && request.resource.data.isActive == true;
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
-    // Surahs: Public can only read published surahs. Single permanent admin has full control.
+    // Server-managed admin session & revocation records: never accessible from browsers
+    match /admin_sessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    // Surahs: Public callers can ONLY read published surahs (query MUST include where('isPublished', '==', true)).
+    // Verified permanent owner has full read/write control.
     match /surahs/{surahId} {
       allow read: if resource.data.isPublished == true || isAdmin();
       allow write: if isAdmin();
@@ -57,19 +55,36 @@ service cloud.firestore {
       }
     }
 
-    // Admin audit logs: only verified single permanent admin can read and create, immutable
+    // Admin audit logs: only verified permanent owner can read and create; strictly immutable
     match /admin_logs/{logId} {
       allow read, create: if isAdmin();
       allow update, delete: if false;
     }
 
-    // Version snapshots: only verified single permanent admin can read and create, immutable
+    // Version snapshots: only verified permanent owner can read and create; strictly immutable
     match /version_snapshots/{snapshotId} {
       allow read, create: if isAdmin();
       allow update, delete: if false;
     }
 
-    // User bookmarks and listening history: private to each user
+    // CMS Collections: Public read, strictly verified permanent owner write
+    match /qaris/{qariId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /prayer_times_overrides/{cityId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /education_content/{lessonId} {
+      allow read: if resource.data.isPublished == true || isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // User bookmarks, listening history, Hifz progress, profile & notifications:
+    // strictly private to each signed-in user
     match /users/{userId} {
       allow read, write: if isSignedIn() && request.auth.uid == userId;
 
@@ -80,12 +95,33 @@ service cloud.firestore {
       match /history/{historyId} {
         allow read, write: if isSignedIn() && request.auth.uid == userId;
       }
+
+      match /hifz/{docId} {
+        allow read, write: if isSignedIn() && request.auth.uid == userId;
+      }
+
+      match /profile/{docId} {
+        allow read, write: if isSignedIn() && request.auth.uid == userId;
+      }
+
+      match /notifications/{docId} {
+        allow read, write: if isSignedIn() && request.auth.uid == userId;
+      }
     }
 
-    // System collection: readable for healthcheck, write is strictly restricted to single permanent admin
-    match /system/{docId} {
+    // System healthcheck is readable for live connectivity probes; admin_owner is strictly server-written
+    match /system/healthcheck {
       allow read: if true;
       allow write: if isAdmin();
+    }
+
+    match /system/admin_owner {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /system/{docId} {
+      allow read, write: if isAdmin();
     }
   }
 }

@@ -117,34 +117,41 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [currentSurah]);
 
   // High-precision requestAnimationFrame loop for Ayah synchronization (<16ms)
+  // Strictly highlights and loops ONLY verified timestamps (never simulates sync on missing/unverified data)
   const syncLoop = useCallback(() => {
     const audio = audioRef.current;
     if (!audio) return;
 
     if (!audio.paused && currentAyahs.length > 0) {
       const currentMs = audio.currentTime * 1000;
+      const verifiedAyahs = currentAyahs.filter(
+        (a) => a.timestampStatus === 'verified' && a.startMs !== null && a.endMs !== null
+      );
 
-      // Find the Ayah that matches currentMs
       let matchedAyahNumber: number | null = null;
-      for (const ayah of currentAyahs) {
-        if (
-          ayah.startMs !== null &&
-          ayah.endMs !== null &&
-          currentMs >= ayah.startMs &&
-          currentMs < ayah.endMs
-        ) {
-          matchedAyahNumber = ayah.ayahNumber;
-          break;
+      if (verifiedAyahs.length > 0) {
+        // If ayah repeat mode is enabled, loop the currently active verified ayah
+        if (repeatMode === 'ayah' && activeAyahNumber !== null) {
+          const loopingAyah = verifiedAyahs.find((a) => a.ayahNumber === activeAyahNumber);
+          if (loopingAyah && loopingAyah.startMs !== null && loopingAyah.endMs !== null) {
+            if (currentMs >= loopingAyah.endMs - 60) {
+              audio.currentTime = loopingAyah.startMs / 1000;
+              matchedAyahNumber = loopingAyah.ayahNumber;
+            }
+          }
         }
-      }
 
-      // If no strict range matched but audio is playing, pick closest by start time
-      if (matchedAyahNumber === null && currentAyahs[0]?.startMs !== null) {
-        for (let i = currentAyahs.length - 1; i >= 0; i--) {
-          const a = currentAyahs[i];
-          if (a.startMs !== null && currentMs >= a.startMs) {
-            matchedAyahNumber = a.ayahNumber;
-            break;
+        if (matchedAyahNumber === null) {
+          for (const ayah of verifiedAyahs) {
+            if (
+              ayah.startMs !== null &&
+              ayah.endMs !== null &&
+              currentMs >= ayah.startMs &&
+              currentMs < ayah.endMs
+            ) {
+              matchedAyahNumber = ayah.ayahNumber;
+              break;
+            }
           }
         }
       }
@@ -167,7 +174,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (isPlaying) {
       animationFrameRef.current = requestAnimationFrame(syncLoop);
     }
-  }, [currentAyahs, currentSurah, isPlaying]);
+  }, [currentAyahs, currentSurah, isPlaying, repeatMode, activeAyahNumber]);
 
   useEffect(() => {
     if (isPlaying) {
@@ -267,7 +274,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const target = currentAyahs.find((a) => a.ayahNumber === ayahNumber);
     if (!target) return;
 
-    if (target.startMs !== null) {
+    if (target.timestampStatus === 'verified' && target.startMs !== null) {
       seekTo(target.startMs / 1000);
       setActiveAyahNumber(ayahNumber);
       if (!isPlaying) {
@@ -275,7 +282,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     } else {
       setAudioNotice(
-        `${ayahNumber}-oyat uchun vaqt belgisi (timestamp) hali kiritilmagan. Admin panelda belgilash mumkin.`
+        `${ayahNumber}-oyat uchun tasdiqlangan vaqt belgisi (timestamp) hali kiritilmagan. Admin paneldagi Sinxronlash studiyasidan belgilash mumkin.`
       );
     }
   };

@@ -26,8 +26,8 @@ function isPlaceholder(val?: string): boolean {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
 
-  // Resolve strictly the 6 Firebase client variables from process.env (AI Studio Secrets) or .env
-  // Never expose server-only secrets (ADMIN_INITIAL_*, FIREBASE_SERVICE_ACCOUNT_KEY, etc.)
+  // Resolve only the 6 public Firebase Web App client identifiers from process.env or .env.
+  // Server-side Firebase Admin uses Cloud Run Application Default Credentials (ADC) exclusively.
   const getFirebaseEnv = (viteKey: string, plainKey: string): string => {
     const candidates = [
       process.env[viteKey],

@@ -16,4 +16,4 @@
 
 ## 3. Noted Environment Observations
 - The workspace does not contain a `.git` repository directory, so a local Git checkpoint/branch could not be created inside this sandbox environment; all changes are cleanly organized in the workspace ready for commit/push on your GitHub `main` or development branch.
-- Prior to Phase 01 start, the local `.env` file was deleted by the user, so server-side environment variables (`ADMIN_INITIAL_USERNAME`, `ADMIN_INITIAL_PASSWORD`, and Firebase keys) must remain configured via deployment/AI Studio Secrets.
+- Phase 01-H replaced legacy manual admin credential and service-account secrets with Cloud Run native Application Default Credentials (ADC) and single-owner Google Identity authentication (see `docs/PHASE_01H_ZERO_SECRETS_ARCHITECTURE.md`).

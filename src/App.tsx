@@ -23,6 +23,7 @@ import { IslamicHubView, HubSectionId } from './views/IslamicHubView';
 import { FavoritesView } from './views/FavoritesView';
 import { HistoryView } from './views/HistoryView';
 import { SettingsView } from './views/SettingsView';
+import { ProfileView } from './views/ProfileView';
 import { AdminView } from './views/AdminView';
 import { PAGE_TRANSITION, runViewTransition } from './design-system/motion';
 
@@ -85,7 +86,8 @@ function AppShell() {
       else if (e.key === '3') navigateTo('reader');
       else if (e.key === '4') navigateTo('audio');
       else if (e.key === '5') navigateTo('hub');
-      else if (e.key === '6') navigateTo('settings');
+      else if (e.key === '6') navigateTo('profile');
+      else if (e.key === '7') navigateTo('settings');
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -163,6 +165,14 @@ function AppShell() {
               {activeTab === 'hub' && (
                 <IslamicHubView
                   initialSection={hubSection}
+                  onOpenSurah={handleOpenSurah}
+                />
+              )}
+
+              {activeTab === 'profile' && (
+                <ProfileView
+                  onNavigateCabinet={(tab) => navigateTo(tab)}
+                  onNavigateHub={(sub) => navigateTo('hub', sub)}
                   onOpenSurah={handleOpenSurah}
                 />
               )}

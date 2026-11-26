@@ -17,6 +17,7 @@ export type PrimaryRoute =
   | 'reader'
   | 'audio'
   | 'hub'
+  | 'profile'
   | 'favorites'
   | 'history'
   | 'settings'
@@ -33,7 +34,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, setActiveTab }) => {
     { id: 'quran', label: "Qur'on", match: ['quran', 'surah_detail'] },
     { id: 'audio', label: 'Tilovatlar', match: ['audio'] },
     { id: 'hub', label: 'Ilm va Ibodat', match: ['hub'] },
-    { id: 'favorites', label: 'Kabinet', match: ['favorites', 'history', 'settings', 'admin'] },
+    { id: 'profile', label: 'Kabinet', match: ['profile', 'favorites', 'history', 'settings', 'admin'] },
   ];
 
   return (

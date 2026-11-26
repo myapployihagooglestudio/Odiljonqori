@@ -9,13 +9,11 @@ import React, { useState, useEffect, useRef } from 'react';
 import { 
   ShieldCheck, 
   Lock, 
-  User,
   LogOut, 
   CheckCircle2, 
   AlertCircle, 
   Upload, 
   Music, 
-  Clock, 
   Save, 
   Download, 
   Search, 
@@ -27,7 +25,11 @@ import {
   UserCheck,
   RefreshCw,
   FileAudio,
-  Trash2
+  Trash2,
+  Server,
+  KeyRound,
+  ShieldAlert,
+  Cloud
 } from 'lucide-react';
 
 import { Surah, Ayah, AdminLog } from '../types/quran';
@@ -40,43 +42,58 @@ import {
   exportFullDatabaseBackup, 
   importFullDatabaseBackup, 
   testFirestoreConnection,
+  testStorageConnection,
   uploadSurahAudio,
   removeSurahAudio
 } from '../services/storageService';
 import { 
-  getStoredFirebaseConfig, 
-  saveStoredFirebaseConfig, 
-  clearStoredFirebaseConfig,
   firebaseConfigSource,
   firebaseConfigError,
+  isFirebaseActive,
   onFirebaseLifecycleChange,
-  type FirebaseRuntimeConfig,
+  syncServerFirebaseConfig,
   type FirebaseConfigSource
 } from '../services/firebase';
 import {
-  loginPermanentAdmin,
+  getAdminAuthStatus,
+  signInAdminWithGoogle,
+  bootstrapPermanentAdminWithGoogle,
   verifyPermanentAdminSession,
   logoutPermanentAdmin,
-  type VerifiedAdminIdentity
+  revokeAllAdminSessions,
+  fetchAdminDiagnostics,
+  type VerifiedAdminIdentity,
+  type AdminAuthStatus,
+  type AdminServerDiagnostics
 } from '../services/adminAuthService';
+import { AdminCmsPanel } from '../components/admin/AdminCmsPanel';
+
+const CONFIG_SOURCE_LABELS: Record<FirebaseConfigSource, string> = {
+  'adc-discovery': 'Cloud Run ADC (Firebase Management API)',
+  'applet-config': 'firebase-applet-config.json',
+  environment: 'Runtime Environment (VITE_FIREBASE_*)',
+  none: 'Aniqlanmagan',
+};
 
 export const AdminView: React.FC = () => {
   // Single permanent administrator session state
   const [adminIdentity, setAdminIdentity] = useState<VerifiedAdminIdentity | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
   
-  // Login form state (Strictly Username & Password only)
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
+  // One-time owner bootstrap confirmation code (only shown when bootstrapMethod === 'bootstrap_code')
+  const [bootstrapCode, setBootstrapCode] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
   // Workspace state
-  const [activeTab, setActiveTab] = useState<'surahs' | 'sync_studio' | 'firebase_backup' | 'logs' | 'architecture'>('surahs');
+  const [activeTab, setActiveTab] = useState<'surahs' | 'sync_studio' | 'firebase_backup' | 'logs' | 'cms_manage'>('surahs');
   const [surahs, setSurahs] = useState<Surah[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'has_audio' | 'missing_audio' | 'published' | 'unpublished'>('all');
   const [selectedSurah, setSelectedSurah] = useState<Surah | null>(null);
+  const [confirmRemoveAudio, setConfirmRemoveAudio] = useState(false);
+  const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
 
   // Audio Upload state
   const [audioFileToUpload, setAudioFileToUpload] = useState<File | null>(null);
@@ -90,40 +107,80 @@ export const AdminView: React.FC = () => {
   const [studioAudioCurrentTime, setStudioAudioCurrentTime] = useState<number>(0);
   const studioAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  // Firebase & Backup state
-  const [firebaseConfig, setFirebaseConfig] = useState<Partial<FirebaseRuntimeConfig>>(() => {
-    return getStoredFirebaseConfig() || {};
-  });
+  // Automatic Cloud Run & Firebase Diagnostic state (zero manual secret inputs)
   const [activeConfigSource, setActiveConfigSource] = useState<FirebaseConfigSource>(firebaseConfigSource);
   const [activeConfigError, setActiveConfigError] = useState<string | undefined>(firebaseConfigError);
-  const [firestoreStatus, setFirestoreStatus] = useState<{ connected: boolean; message: string; projectId?: string } | null>(null);
-  const [isTestingDb, setIsTestingDb] = useState(false);
+  const [serverDiagnostics, setServerDiagnostics] = useState<AdminServerDiagnostics | null>(null);
+  const [clientFirestoreStatus, setClientFirestoreStatus] = useState<{ connected: boolean; message: string; projectId?: string } | null>(null);
+  const [clientStorageStatus, setClientStorageStatus] = useState<{ connected: boolean; bucket?: string; message: string } | null>(null);
+  const [lastDiagnosticRunAt, setLastDiagnosticRunAt] = useState<string | null>(null);
+  const [isRunningDiagnostics, setIsRunningDiagnostics] = useState(false);
   const [logs, setLogs] = useState<AdminLog[]>([]);
   const [feedbackMessage, setFeedbackMessage] = useState<{ text: string; isError?: boolean } | null>(null);
 
-  // Subscribe to Firebase dynamic re-initialization events
+  // Subscribe to Firebase automatic lifecycle updates
   useEffect(() => {
     const unsubscribe = onFirebaseLifecycleChange(() => {
       setActiveConfigSource(firebaseConfigSource);
       setActiveConfigError(firebaseConfigError);
-      setFirebaseConfig(getStoredFirebaseConfig() || {});
     });
     return () => unsubscribe();
   }, []);
 
-  // Verify permanent admin session on mount and periodically check session expiry
+  const refreshAuthStatus = async () => {
+    const status = await getAdminAuthStatus();
+    setAuthStatus(status);
+    return status;
+  };
+
+  const runLiveDiagnostics = async (forceRefresh = false) => {
+    setIsRunningDiagnostics(true);
+    try {
+      if (forceRefresh) {
+        await syncServerFirebaseConfig();
+      }
+      const [srvRes, fsProbe] = await Promise.all([
+        fetchAdminDiagnostics(forceRefresh),
+        testFirestoreConnection(),
+      ]);
+      const storageProbe = testStorageConnection();
+
+      if (srvRes.ok && srvRes.data) {
+        setServerDiagnostics(srvRes.data);
+      }
+      setClientFirestoreStatus(fsProbe);
+      setClientStorageStatus(storageProbe);
+      setActiveConfigSource(firebaseConfigSource);
+      setActiveConfigError(firebaseConfigError);
+      if (fsProbe.connected || srvRes.data?.services.firestore.ok) {
+        setLastDiagnosticRunAt(new Date().toISOString());
+      }
+    } finally {
+      setIsRunningDiagnostics(false);
+    }
+  };
+
+  // Verify permanent admin session on mount and periodically check session expiry/revocation
   useEffect(() => {
     let mounted = true;
 
     const verifySession = async (isInitial: boolean) => {
       if (isInitial) setAuthLoading(true);
-      const res = await verifyPermanentAdminSession();
+      const [res, status] = await Promise.all([
+        verifyPermanentAdminSession(),
+        isInitial ? getAdminAuthStatus() : Promise.resolve(null),
+      ]);
       if (!mounted) return;
+
+      if (status) {
+        setAuthStatus(status);
+      }
 
       if (res.authenticated && res.admin) {
         setAdminIdentity(res.admin);
         if (isInitial) {
           loadData();
+          runLiveDiagnostics(false);
         }
       } else {
         setAdminIdentity(null);
@@ -136,7 +193,7 @@ export const AdminView: React.FC = () => {
 
     verifySession(true);
 
-    // Check session validity every 60 seconds
+    // Re-verify session every 60 seconds (enforces server-side revocation & expiry)
     const intervalId = setInterval(() => {
       verifySession(false);
     }, 60 * 1000);
@@ -148,7 +205,7 @@ export const AdminView: React.FC = () => {
   }, []);
 
   const loadData = () => {
-    getAllSurahs().then(setSurahs);
+    getAllSurahs({ includeUnpublished: true }).then(setSurahs);
     getAdminLogs().then(setLogs);
   };
 
@@ -167,32 +224,56 @@ export const AdminView: React.FC = () => {
     return () => audio.removeEventListener('timeupdate', handleTime);
   }, [studioAudioRef.current]);
 
-  // Handle Single Permanent Admin Login (Username & Password verified on server)
-  const handleAdminLogin = async (e: React.FormEvent) => {
+  // Handle Verified Permanent Owner Google Sign-In
+  const handleGoogleSignIn = async () => {
+    setAuthError(null);
+    setAuthSubmitting(true);
+    try {
+      const result = await signInAdminWithGoogle();
+      if (result.authenticated && result.admin) {
+        setAdminIdentity(result.admin);
+        setFeedbackMessage({
+          text: result.message || 'Google hisobingiz orqali muvaffaqiyatli kirdingiz!',
+        });
+        loadData();
+        runLiveDiagnostics(false);
+        setTimeout(() => setFeedbackMessage(null), 4000);
+      } else {
+        if (result.bootstrapRequired) {
+          await refreshAuthStatus();
+        }
+        setAuthError(result.error || "Kirish rad etildi. Faqat tasdiqlangan bosh administrator kira oladi.");
+      }
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  // Handle One-Time First-Administrator Owner Bootstrap
+  const handleOwnerBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-
-    if (!username.trim() || !password) {
-      setAuthError("Foydalanuvchi nomi va parol kiritilishi shart.");
+    if (authStatus?.bootstrapMethod === 'bootstrap_code' && !bootstrapCode.trim()) {
+      setAuthError("Cloud Run server loglarida ko'rsatilgan bir martalik tasdiqlash kodini kiriting.");
       return;
     }
 
     setAuthSubmitting(true);
     try {
-      const result = await loginPermanentAdmin(username, password);
+      const result = await bootstrapPermanentAdminWithGoogle(bootstrapCode);
       if (result.authenticated && result.admin) {
         setAdminIdentity(result.admin);
-        setPassword('');
+        setBootstrapCode('');
+        await refreshAuthStatus();
         setFeedbackMessage({
-          text: result.message || "Tizimga muvaffaqiyatli kirdingiz!",
+          text: result.message || 'Bosh administrator muvaffaqiyatli biriktirildi!',
         });
         loadData();
-        setTimeout(() => setFeedbackMessage(null), 4000);
+        runLiveDiagnostics(true);
+        setTimeout(() => setFeedbackMessage(null), 5000);
       } else {
-        setAuthError(result.error || "Foydalanuvchi nomi yoki maxfiy parol noto'g'ri.");
+        setAuthError(result.error || 'Bosh administratorni biriktirish rad etildi.');
       }
-    } catch (err: any) {
-      setAuthError(`Server bilan ulanishda xatolik: ${err?.message || "Tarmoq xatosi"}`);
     } finally {
       setAuthSubmitting(false);
     }
@@ -201,8 +282,22 @@ export const AdminView: React.FC = () => {
   const handleSignOut = async () => {
     await logoutPermanentAdmin();
     setAdminIdentity(null);
-    setPassword('');
+    setServerDiagnostics(null);
     setAuthError(null);
+    setConfirmRevokeAll(false);
+    await refreshAuthStatus();
+  };
+
+  const handleRevokeAllSessions = async () => {
+    const res = await revokeAllAdminSessions();
+    setAdminIdentity(null);
+    setServerDiagnostics(null);
+    setConfirmRevokeAll(false);
+    setAuthError(res.success ? null : res.message);
+    if (res.success) {
+      setFeedbackMessage({ text: res.message });
+    }
+    await refreshAuthStatus();
   };
 
   // Surah Edit Save
@@ -252,13 +347,10 @@ export const AdminView: React.FC = () => {
     }
   };
 
-  // Remove Audio via Firebase
+  // Remove Audio via Firebase (inline confirmation — no window.confirm)
   const handleRemoveAudio = async () => {
     if (!selectedSurah) return;
-    if (!confirm(`«${selectedSurah.nameUzbek}» surasining audio faylini o'chirishni tasdiqlaysizmi?`)) {
-      return;
-    }
-
+    setConfirmRemoveAudio(false);
     setFeedbackMessage({ text: "Audio fayl olib tashlanmoqda..." });
     const res = await removeSurahAudio(selectedSurah.number, adminIdentity);
     if (res.success) {
@@ -319,55 +411,12 @@ export const AdminView: React.FC = () => {
     }
   };
 
-  // Firebase config update, dynamic re-initialization & real Firestore server probe
-  const handleSaveFirebaseConfig = async () => {
-    setIsTestingDb(true);
-    setFirestoreStatus(null);
-    setFeedbackMessage({ text: "Firebase qayta ishga tushirilmoqda va server bilan aloqa tekshirilmoqda..." });
-
-    const initResult = await saveStoredFirebaseConfig(firebaseConfig);
-    setActiveConfigSource(firebaseConfigSource);
-    setActiveConfigError(firebaseConfigError);
-
-    if (!initResult.isConfigured) {
-      const errMsg =
-        initResult.error ||
-        firebaseConfigError ||
-        "Firebase konfiguratsiyasi to'liq emas yoki noto'g'ri.";
-      setFirestoreStatus({
-        connected: false,
-        message: errMsg,
-      });
-      setFeedbackMessage({ text: errMsg, isError: true });
-      setIsTestingDb(false);
-      return;
-    }
-
-    const status = await testFirestoreConnection();
-    setFirestoreStatus(status);
-    setFeedbackMessage({
-      text: status.message,
-      isError: !status.connected,
-    });
-    if (status.connected) {
-      loadData();
-    }
-    setIsTestingDb(false);
-  };
-
-  const handleResetFirebaseConfig = async () => {
-    setIsTestingDb(true);
-    await clearStoredFirebaseConfig();
-    const envCfg = getStoredFirebaseConfig() || {};
-    setFirebaseConfig(envCfg);
-    setActiveConfigSource(firebaseConfigSource);
-    setActiveConfigError(firebaseConfigError);
-    const status = await testFirestoreConnection();
-    setFirestoreStatus(status);
-    setIsTestingDb(false);
-    setFeedbackMessage({
-      text: "Brauzer xotirasidagi sozlamalar tozalandi va Environment konfiguratsiyasidan qayta yuklandi.",
-    });
+  // Refresh automatic diagnostics (ADC, IAM, Firestore, Auth, Storage)
+  const handleRefreshDiagnostics = async () => {
+    setFeedbackMessage({ text: 'Cloud Run ADC va Firebase jonli diagnostikasi tekshirilmoqda...' });
+    await runLiveDiagnostics(true);
+    setFeedbackMessage({ text: 'Jonli diagnostika yangilandi.' });
+    setTimeout(() => setFeedbackMessage(null), 3500);
   };
 
   // Download Backup JSON
@@ -412,74 +461,136 @@ export const AdminView: React.FC = () => {
     );
   }
 
-  // Strictly require verified server-authenticated permanent admin session
+  // Strictly require verified server-authenticated permanent owner session
   if (!adminIdentity) {
+    const firebaseReady = Boolean(authStatus?.firebaseConfigured && isFirebaseActive);
+    const isBootstrap = Boolean(authStatus?.bootstrapRequired);
+
     return (
-      <div className="max-w-md mx-auto my-10 p-6 sm:p-8 rounded-3xl surface-elevated text-[var(--text-primary)]">
-        <div className="text-center space-y-2 mb-6">
+      <div className="max-w-lg mx-auto my-10 p-6 sm:p-8 rounded-3xl surface-elevated text-[var(--text-primary)] space-y-6">
+        <div className="text-center space-y-2">
           <div className="w-14 h-14 mx-auto rounded-2xl bg-[var(--accent-primary-soft)] border border-[var(--border-default)] flex items-center justify-center">
             <ShieldCheck className="w-7 h-7 text-[var(--text-accent)]" />
           </div>
-          <h2 className="text-xl font-bold text-[var(--text-primary)]">Boshqaruv Markaziga Kirish</h2>
+          <h2 className="text-xl font-bold text-[var(--text-primary)]">
+            {isBootstrap ? 'Bosh Administratorni Biriktirish' : 'Boshqaruv Markaziga Kirish'}
+          </h2>
           <p className="text-xs text-[var(--text-muted)]">
-            ODILJON QORI — Yagona doimiy administrator tizimi
+            ODILJON QORI — Zero-Secrets Google Identity &amp; Cloud Run ADC himoyasi
           </p>
         </div>
 
         {authError && (
-          <div className="mb-5 p-3.5 rounded-xl bg-[var(--state-danger-bg)] border border-[var(--state-danger)]/40 text-[var(--state-danger)] text-xs flex items-center gap-2.5">
-            <AlertCircle className="w-4 h-4 flex-shrink-0" />
+          <div className="p-3.5 rounded-xl bg-[var(--state-danger-bg)] border border-[var(--state-danger)]/40 text-[var(--state-danger)] text-xs flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
             <span>{authError}</span>
           </div>
         )}
 
-        <form onSubmit={handleAdminLogin} className="space-y-4" noValidate>
-          <div>
-            <label htmlFor="admin-username-input" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
-              Foydalanuvchi nomi (Login)
-            </label>
-            <div className="relative">
-              <User className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                id="admin-username-input"
-                type="text"
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="Foydalanuvchi nomini kiriting"
-                className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)]"
-                required
-              />
+        {!firebaseReady ? (
+          <div className="space-y-4">
+            <div className="p-4 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] space-y-2.5 text-xs">
+              <div className="flex items-center gap-2 font-bold text-[var(--state-warning)]">
+                <Cloud className="w-4 h-4 shrink-0" />
+                <span>Firebase Web App konfiguratsiyasi hali aniqlanmadi</span>
+              </div>
+              <p className="text-[var(--text-secondary)] leading-relaxed">
+                {authStatus?.discoveryMessage ||
+                  activeConfigError ||
+                  "Server Cloud Run ADC orqali Firebase Web App konfiguratsiyasini avtomatik aniqlashga urindi, ammo ruxsat yoki loyiha ID hali biriktirilmagan."}
+              </p>
+              <div className="pt-2 border-t border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)] space-y-1">
+                <p className="font-semibold text-[var(--text-primary)]">Bir martalik infratuzilma sharti:</p>
+                <p>1. Google Cloud loyihasida <span className="font-mono">firebase.googleapis.com</span> API ni yoqing va Cloud Run Service Account&apos;ga <span className="font-mono">roles/firebase.viewer</span> bering.</p>
+                <p>2. Yoki ommaviy Web App parametrlarini (<span className="font-mono">VITE_FIREBASE_*</span>) muhitga ulang. Hech qanday maxfiy kalit yoki parol kiritish shart emas.</p>
+              </div>
             </div>
-          </div>
 
-          <div>
-            <label htmlFor="admin-password-input" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
-              Maxfiy parol
-            </label>
-            <div className="relative">
-              <Lock className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                id="admin-password-input"
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••••••"
-                className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)]"
-                required
-              />
+            <button
+              type="button"
+              onClick={async () => {
+                setAuthError(null);
+                await syncServerFirebaseConfig();
+                await refreshAuthStatus();
+              }}
+              className="w-full min-h-[44px] py-2.5 rounded-xl surface-card border border-[var(--border-default)] text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--border-strong)] flex items-center justify-center gap-2"
+            >
+              <RefreshCw className="w-4 h-4" />
+              <span>Konfiguratsiyani qayta tekshirish</span>
+            </button>
+          </div>
+        ) : isBootstrap ? (
+          <form onSubmit={handleOwnerBootstrap} className="space-y-4">
+            <div className="p-4 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs text-[var(--text-secondary)] space-y-1.5">
+              <p className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-[var(--text-accent)]" />
+                <span>Bir martalik boshlang&apos;ich tasdiqlash (Owner Bootstrap)</span>
+              </p>
+              <p className="leading-relaxed">
+                {authStatus?.bootstrapMethod === 'owner_email'
+                  ? "Tizimda hali bosh administrator biriktirilmagan. Oldindan belgilangan tasdiqlangan Google hisobingiz bilan kiring — ushbu hisob yagona doimiy administrator sifatida qulflanadi."
+                  : "Tizimda hali bosh administrator biriktirilmagan. Begona shaxslar kirishini oldini olish uchun Cloud Run server loglarida ko'rsatilgan bir martalik kodni kiriting va Google hisobingiz bilan tasdiqlang."}
+              </p>
             </div>
-          </div>
 
-          <button
-            type="submit"
-            disabled={authSubmitting}
-            className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 transition-opacity disabled:opacity-50 tactile-press"
-          >
-            {authSubmitting ? "Serverda tekshirilmoqda..." : "Tizimga kirish"}
-          </button>
-        </form>
+            {authStatus?.bootstrapMethod === 'bootstrap_code' && (
+              <div>
+                <label
+                  htmlFor="admin-bootstrap-code"
+                  className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium"
+                >
+                  Bir martalik server tasdiqlash kodi (Cloud Run Logs)
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="admin-bootstrap-code"
+                    type="text"
+                    autoComplete="off"
+                    value={bootstrapCode}
+                    onChange={(e) => setBootstrapCode(e.target.value)}
+                    placeholder="XXXXXX-XXXXXX-XXXXXX-XXXXXX"
+                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm font-mono uppercase text-[var(--text-primary)] focus:border-[var(--border-strong)]"
+                    required
+                  />
+                </div>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 transition-opacity disabled:opacity-50 tactile-press flex items-center justify-center gap-2"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>
+                {authSubmitting
+                  ? 'Google shaxsi tasdiqlanmoqda...'
+                  : 'Google hisobi bilan Bosh Administratorni tasdiqlash'}
+              </span>
+            </button>
+          </form>
+        ) : (
+          <div className="space-y-4">
+            <div className="p-4 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs text-[var(--text-secondary)] leading-relaxed">
+              Boshqaruv markazi faqat yagona doimiy tizim egasi uchun himoyalangan. Parolsiz, xavfsiz HttpOnly sessiya va Google Identity orqali kiring.
+            </div>
+
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={authSubmitting}
+              className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 transition-opacity disabled:opacity-50 tactile-press flex items-center justify-center gap-2"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>
+                {authSubmitting
+                  ? 'Google hisobi tekshirilmoqda...'
+                  : 'Google hisobi bilan kirish'}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -523,25 +634,58 @@ export const AdminView: React.FC = () => {
           <div>
             <p className="text-xs font-semibold text-[var(--state-success)] inline-flex items-center gap-1.5">
               <UserCheck className="w-3.5 h-3.5" />
-              <span>Tasdiqlangan administrator: {adminIdentity.username}</span>
+              <span>
+                Tasdiqlangan bosh administrator: {adminIdentity.displayName} ({adminIdentity.email})
+              </span>
             </p>
             <h1 className="text-lg sm:text-xl font-bold text-[var(--text-primary)]">
               ODILJON QORI — Boshqaruv Markazi
             </h1>
             <p className="text-xs text-[var(--text-muted)]">
-              Firestore va Firebase Storage bilan haqiqiy sinxronlashgan boshqaruv
+              Cloud Run ADC, Google Identity va Firestore bilan haqiqiy sinxronlashgan boshqaruv
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleSignOut}
-          className="min-h-[40px] px-4 rounded-xl bg-[var(--state-danger-bg)] text-[var(--state-danger)] border border-[var(--state-danger)]/30 text-xs font-semibold flex items-center gap-1.5 transition-colors self-start md:self-auto"
-        >
-          <LogOut className="w-3.5 h-3.5" />
-          <span>Chiqish</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+          {confirmRevokeAll ? (
+            <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--state-danger-bg)] border border-[var(--state-danger)]/40 text-xs">
+              <span className="text-[var(--state-danger)] font-medium">Barcha qurilmalardan chiqilsinmi?</span>
+              <button
+                type="button"
+                onClick={handleRevokeAllSessions}
+                className="px-2.5 py-1 rounded-lg bg-[var(--state-danger)] text-white font-semibold"
+              >
+                Tasdiqlash
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmRevokeAll(false)}
+                className="px-2 py-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                Bekor
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmRevokeAll(true)}
+              className="min-h-[40px] px-3.5 rounded-xl surface-card border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>Barcha sessiyalarni bekor qilish</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="min-h-[40px] px-4 rounded-xl bg-[var(--state-danger-bg)] text-[var(--state-danger)] border border-[var(--state-danger)]/30 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Chiqish</span>
+          </button>
+        </div>
       </div>
 
       {/* Global Feedback Banner */}
@@ -597,7 +741,7 @@ export const AdminView: React.FC = () => {
           { id: 'sync_studio', label: 'Oyat Sinxronlash', icon: Sliders },
           { id: 'firebase_backup', label: 'Firebase va Zaxira', icon: Database },
           { id: 'logs', label: 'Audit Jurnali', icon: Activity },
-          { id: 'architecture', label: 'Ekotizim Modullari', icon: ShieldCheck },
+          { id: 'cms_manage', label: 'Ekotizim CMS va Statistika', icon: ShieldCheck },
         ].map((tab) => {
           const Icon = tab.icon;
           const isActive = activeTab === tab.id;
@@ -623,60 +767,51 @@ export const AdminView: React.FC = () => {
       {activeTab === 'surahs' && (
         <div className="space-y-4">
           {/* Filters & Search */}
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-[#061d15] p-3.5 rounded-2xl border border-[#d4af37]/20">
-            {/* Filter buttons */}
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 surface-card p-3.5 rounded-2xl">
             <div className="flex flex-wrap items-center gap-1.5">
               {[
                 { id: 'all', label: 'Barchasi', count: surahs.length },
-                { id: 'has_audio', label: 'Audio bor', count: totalWithAudio, color: 'text-emerald-400' },
-                { id: 'missing_audio', label: 'Kutilmoqda', count: 114 - totalWithAudio, color: 'text-amber-400' },
-                { id: 'published', label: 'Nashr qilingan', count: surahs.filter((s) => s.isPublished).length, color: 'text-[#d4af37]' },
-                { id: 'unpublished', label: 'Qoralama', count: surahs.filter((s) => !s.isPublished).length, color: 'text-zinc-400' },
+                { id: 'has_audio', label: 'Audio bor', count: totalWithAudio },
+                { id: 'missing_audio', label: 'Kutilmoqda', count: 114 - totalWithAudio },
+                { id: 'published', label: 'Nashr qilingan', count: surahs.filter((s) => s.isPublished).length },
+                { id: 'unpublished', label: 'Qoralama', count: surahs.filter((s) => !s.isPublished).length },
               ].map((f) => {
                 const isSelected = statusFilter === f.id;
                 return (
                   <button
                     key={f.id}
+                    type="button"
                     onClick={() => setStatusFilter(f.id as any)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
                       isSelected
-                        ? 'bg-[#d4af37] text-[#041510] font-bold shadow-md'
-                        : 'bg-[#041510] text-[#8fa89e] hover:text-[#f8f6f0] border border-[#d4af37]/20'
+                        ? 'bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold'
+                        : 'bg-[var(--bg-surface-muted)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)]'
                     }`}
                   >
                     <span>{f.label}</span>
-                    <span
-                      className={`text-[10px] px-1.5 py-0.2 rounded-full ${
-                        isSelected
-                          ? 'bg-[#041510] text-[#d4af37]'
-                          : 'bg-[#061d15] text-[#8fa89e]'
-                      }`}
-                    >
-                      {f.count}
-                    </span>
+                    <span className="text-[11px] font-mono opacity-80">({f.count})</span>
                   </button>
                 );
               })}
             </div>
 
-            {/* Search Input */}
             <div className="relative w-full md:max-w-xs">
-              <Search className="w-4 h-4 text-[#8fa89e] absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
-                placeholder="Surani nomi yoki raqami..."
+                placeholder="Sura nomi yoki raqami..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-[#041510] border border-[#d4af37]/30 text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
+                className="w-full pl-9 pr-3 py-2 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
               />
             </div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Left: 114 Surahs List */}
-            <div className="lg:col-span-2 bg-[#061d15] border border-[#d4af37]/20 rounded-2xl overflow-hidden divide-y divide-[#d4af37]/10 max-h-[620px] overflow-y-auto">
-              <div className="p-3 bg-[#041510]/80 sticky top-0 z-10 border-b border-[#d4af37]/20 flex items-center justify-between text-[11px] text-[#8fa89e]">
-                <span>Surah ro'yxati ({filteredSurahs.length} ta ko'rsatilmoqda)</span>
+            <div className="lg:col-span-2 surface-card rounded-2xl overflow-hidden divide-y divide-[var(--border-subtle)] max-h-[620px] overflow-y-auto">
+              <div className="p-3 bg-[var(--bg-surface-muted)] sticky top-0 z-10 border-b border-[var(--border-subtle)] flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                <span>Suralar ro&apos;yxati ({filteredSurahs.length} ta ko&apos;rsatilmoqda)</span>
                 <span>Audio va Nashr holati</span>
               </div>
 
@@ -690,39 +825,39 @@ export const AdminView: React.FC = () => {
                       setAudioFileToUpload(null);
                       setUploadError(null);
                     }}
-                    className={`p-3.5 hover:bg-[#092b21] cursor-pointer flex items-center justify-between transition-colors ${
-                      isSelected ? 'bg-[#124e3b]/60 ring-1 ring-inset ring-[#d4af37]/60' : ''
+                    className={`p-3.5 hover:bg-[var(--bg-surface-hover)] cursor-pointer flex items-center justify-between gap-2 transition-colors ${
+                      isSelected ? 'bg-[var(--accent-primary-soft)] ring-1 ring-inset ring-[var(--accent-primary)]' : ''
                     }`}
                   >
-                    <div className="flex items-center gap-3">
-                      <span className="w-8 h-8 rounded-lg bg-[#041510] text-[#d4af37] text-xs font-mono font-bold flex items-center justify-center border border-[#d4af37]/20 flex-shrink-0">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-8 h-8 rounded-lg bg-[var(--bg-surface-muted)] text-[var(--text-accent)] text-xs font-mono font-bold flex items-center justify-center border border-[var(--border-subtle)] flex-shrink-0">
                         {surah.number}
                       </span>
-                      <div>
+                      <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <h4 className="text-xs sm:text-sm font-bold text-[#f8f6f0]">
+                          <h4 className="text-xs sm:text-sm font-bold text-[var(--text-primary)] truncate">
                             {surah.nameUzbek}
                           </h4>
-                          <span className="font-arabic text-xs text-[#d4af37]">
+                          <span className="font-arabic text-xs text-[var(--text-accent)] shrink-0">
                             {surah.nameArabic}
                           </span>
                         </div>
-                        <div className="flex items-center gap-2 text-[10px] text-[#8fa89e] mt-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)] mt-0.5">
                           <span>{surah.revelationType === 'Makkah' ? 'Makkiy' : 'Madaniy'}</span>
-                          <span>•</span>
+                          <span>·</span>
                           <span>{surah.ayahCount} oyat</span>
                           {surah.audioDurationSeconds ? (
                             <>
-                              <span>•</span>
-                              <span className="text-emerald-400 font-mono">
+                              <span>·</span>
+                              <span className="text-[var(--state-success)] font-mono">
                                 {formatDuration(surah.audioDurationSeconds)}
                               </span>
                             </>
                           ) : null}
                           {surah.audioFileSizeBytes ? (
                             <>
-                              <span>•</span>
-                              <span className="font-mono text-[#8fa89e]">
+                              <span>·</span>
+                              <span className="font-mono">
                                 {formatBytes(surah.audioFileSizeBytes)}
                               </span>
                             </>
@@ -731,32 +866,20 @@ export const AdminView: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      {/* Audio Badge */}
+                    <div className="flex items-center gap-2.5 shrink-0 text-[11px] font-semibold">
                       {surah.audioUrl ? (
-                        <span
-                          className={`text-[10px] px-2 py-0.5 rounded-full font-semibold border flex items-center gap-1 ${
-                            surah.audioStatus === 'verified'
-                              ? 'bg-emerald-950 text-emerald-300 border-emerald-500/30'
-                              : 'bg-teal-950 text-teal-300 border-teal-500/30'
-                          }`}
-                        >
+                        <span className="text-[var(--state-success)] flex items-center gap-1">
                           <Music className="w-3 h-3" />
                           <span>{surah.audioStatus === 'verified' ? 'Tasdiqlangan' : 'Audio bor'}</span>
                         </span>
                       ) : (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-950 text-amber-300 border border-amber-500/30">
-                          Kutilmoqda
-                        </span>
+                        <span className="text-[var(--state-warning)]">Kutilmoqda</span>
                       )}
 
-                      {/* Publish Badge */}
                       <span
-                        className={`text-[10px] px-2 py-0.5 rounded-full border ${
-                          surah.isPublished
-                            ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/30'
-                            : 'bg-zinc-900 text-zinc-400 border-zinc-700/40'
-                        }`}
+                        className={
+                          surah.isPublished ? 'text-[var(--text-accent)]' : 'text-[var(--text-muted)]'
+                        }
                       >
                         {surah.isPublished ? 'Nashr' : 'Qoralama'}
                       </span>
@@ -767,92 +890,114 @@ export const AdminView: React.FC = () => {
             </div>
 
             {/* Right: Surah & Audio Editor */}
-            <div className="bg-[#061d15] border border-[#d4af37]/30 rounded-2xl p-5 space-y-4">
+            <div className="surface-card rounded-2xl p-5 space-y-4">
               {selectedSurah ? (
                 <>
-                  <div className="border-b border-[#d4af37]/20 pb-3 flex items-center justify-between">
+                  <div className="border-b border-[var(--border-subtle)] pb-3 flex items-center justify-between">
                     <div>
-                      <span className="text-[10px] uppercase tracking-wider text-[#d4af37] font-bold">
+                      <span className="text-[10px] uppercase tracking-wider text-[var(--text-accent)] font-bold">
                         Surani boshqarish
                       </span>
-                      <h3 className="text-base font-bold text-[#f8f6f0]">
+                      <h3 className="text-base font-bold text-[var(--text-primary)]">
                         {selectedSurah.number}. {selectedSurah.nameUzbek}
                       </h3>
                     </div>
-                    <span className="font-arabic text-2xl text-[#d4af37]">
+                    <span className="font-arabic text-2xl text-[var(--text-accent)]">
                       {selectedSurah.nameArabic}
                     </span>
                   </div>
 
                   {/* IN-LINE AUDIO PREVIEW IF ATTACHED */}
                   {selectedSurah.audioUrl && (
-                    <div className="p-3.5 rounded-xl bg-[#041510] border border-emerald-500/30 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-emerald-400 flex items-center gap-1.5">
+                    <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--state-success)]/35 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[var(--state-success)] flex items-center gap-1.5">
                           <Music className="w-4 h-4" />
-                          <span>Odiljon Qori Qiroati (Tinglab tekshirish)</span>
+                          <span>Odiljon Qori Qiroati</span>
                         </span>
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-300 font-mono">
-                          {formatDuration(selectedSurah.audioDurationSeconds)} • {formatBytes(selectedSurah.audioFileSizeBytes)}
+                        <span className="text-[11px] text-[var(--text-muted)] font-mono">
+                          {formatDuration(selectedSurah.audioDurationSeconds)} · {formatBytes(selectedSurah.audioFileSizeBytes)}
                         </span>
                       </div>
 
                       <audio
                         controls
                         src={selectedSurah.audioUrl}
-                        className="w-full h-8 accent-[#d4af37]"
+                        className="w-full h-9"
                       />
 
-                      <div className="flex items-center justify-between pt-1 border-t border-[#d4af37]/10">
+                      <div className="flex items-center justify-between pt-1.5 border-t border-[var(--border-subtle)]">
                         <span
-                          className="text-[10px] text-[#8fa89e] truncate max-w-[180px]"
+                          className="text-[11px] text-[var(--text-muted)] truncate max-w-[180px]"
                           title={selectedSurah.audioStoragePath || selectedSurah.audioUrl}
                         >
                           {selectedSurah.audioStoragePath || 'Firebase Storage'}
                         </span>
 
-                        <button
-                          type="button"
-                          onClick={handleRemoveAudio}
-                          className="text-xs text-rose-400 hover:text-rose-300 flex items-center gap-1 hover:underline transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Audioni olib tashlash</span>
-                        </button>
+                        {confirmRemoveAudio ? (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handleRemoveAudio}
+                              className="text-xs px-2.5 py-1 rounded-lg bg-[var(--state-danger)] text-white font-semibold"
+                            >
+                              O&apos;chirish
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRemoveAudio(false)}
+                              className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            >
+                              Bekor
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRemoveAudio(true)}
+                            className="text-xs text-[var(--state-danger)] flex items-center gap-1 hover:underline"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Audioni olib tashlash</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
 
                   {/* Audio Upload Box (Firebase Storage) */}
-                  <div className="p-3.5 rounded-xl bg-[#041510] border border-[#d4af37]/30 space-y-3">
+                  <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] space-y-3">
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-[#d4af37] flex items-center gap-1.5">
+                      <span className="text-xs font-bold text-[var(--text-accent)] flex items-center gap-1.5">
                         <FileAudio className="w-4 h-4" />
-                        <span>{selectedSurah.audioUrl ? "Audioni almashtirish / Qayta yuklash" : "Firebase Storage'ga Audio Yuklash"}</span>
+                        <span>{selectedSurah.audioUrl ? "Audioni almashtirish" : "Firebase Storage'ga Audio Yuklash"}</span>
                       </span>
-                      {selectedSurah.audioUrl ? (
-                        <span className="text-[10px] text-emerald-400 font-semibold">Bog'langan</span>
-                      ) : (
-                        <span className="text-[10px] text-amber-400 font-semibold">Yuklanmagan</span>
-                      )}
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          selectedSurah.audioUrl ? 'text-[var(--state-success)]' : 'text-[var(--state-warning)]'
+                        }`}
+                      >
+                        {selectedSurah.audioUrl ? "Bog'langan" : 'Yuklanmagan'}
+                      </span>
                     </div>
 
-                    <p className="text-[11px] text-[#8fa89e]">
-                      Qurilmadan (telefon yoki kompyuter) Odiljon Qorining MP3 audio faylini tanlang:
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Qurilmadan Odiljon Qorining MP3/M4A audio faylini tanlang (yuklashdan oldin dekodlash tekshiriladi):
                     </p>
 
                     <input
                       type="file"
                       accept="audio/*,.mp3,.m4a,.wav"
                       onChange={(e) => setAudioFileToUpload(e.target.files?.[0] || null)}
-                      className="w-full text-xs text-[#8fa89e] file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-[#124e3b] file:text-[#f3e5ab] hover:file:bg-[#d4af37] hover:file:text-[#041510] cursor-pointer"
+                      className="w-full text-xs text-[var(--text-secondary)] file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-[var(--accent-primary-soft)] file:text-[var(--text-accent)] cursor-pointer"
                     />
 
                     {audioFileToUpload && (
                       <button
+                        type="button"
                         onClick={handleAudioUpload}
                         disabled={isUploading}
-                        className="w-full py-2.5 rounded-xl bg-[#124e3b] hover:bg-[#d4af37] text-[#f3e5ab] hover:text-[#041510] border border-[#d4af37]/30 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 shadow-md"
+                        className="w-full py-2.5 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] text-xs font-bold flex items-center justify-center gap-1.5 hover:opacity-92 disabled:opacity-50"
                       >
                         <Upload className="w-3.5 h-3.5" />
                         <span>
@@ -865,13 +1010,13 @@ export const AdminView: React.FC = () => {
 
                     {uploadProgress !== null && isUploading && (
                       <div className="space-y-1">
-                        <div className="flex justify-between text-[10px] text-[#d4af37]">
+                        <div className="flex justify-between text-[11px] text-[var(--text-accent)]">
                           <span>Progress</span>
                           <span>{uploadProgress}%</span>
                         </div>
-                        <div className="w-full bg-[#061d15] h-2 rounded-full overflow-hidden border border-[#d4af37]/20">
+                        <div className="w-full bg-[var(--bg-surface)] h-2 rounded-full overflow-hidden border border-[var(--border-subtle)]">
                           <div
-                            className="bg-gradient-to-r from-[#d4af37] to-[#f3e5ab] h-full transition-all duration-200"
+                            className="bg-[var(--accent-primary)] h-full transition-all duration-200"
                             style={{ width: `${uploadProgress}%` }}
                           />
                         </div>
@@ -879,7 +1024,7 @@ export const AdminView: React.FC = () => {
                     )}
 
                     {uploadError && (
-                      <p className="text-[11px] text-rose-300 bg-rose-950/60 p-2 rounded-lg border border-rose-500/30">
+                      <p className="text-[11px] text-[var(--state-danger)] bg-[var(--state-danger-bg)] p-2.5 rounded-lg border border-[var(--state-danger)]/30">
                         {uploadError}
                       </p>
                     )}
@@ -887,31 +1032,31 @@ export const AdminView: React.FC = () => {
 
                   <div className="space-y-3 text-xs">
                     <div>
-                      <label className="text-[#8fa89e] block mb-1">O'zbekcha nomi:</label>
+                      <label className="text-[var(--text-muted)] block mb-1">O&apos;zbekcha nomi:</label>
                       <input
                         type="text"
                         value={selectedSurah.nameUzbek}
                         onChange={(e) =>
                           setSelectedSurah({ ...selectedSurah, nameUzbek: e.target.value })
                         }
-                        className="w-full px-3 py-2 bg-[#041510] border border-[#d4af37]/30 rounded-xl text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
+                        className="w-full px-3 py-2 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
                       />
                     </div>
 
                     <div>
-                      <label className="text-[#8fa89e] block mb-1">Arabcha nomi:</label>
+                      <label className="text-[var(--text-muted)] block mb-1">Arabcha nomi:</label>
                       <input
                         type="text"
                         value={selectedSurah.nameArabic}
                         onChange={(e) =>
                           setSelectedSurah({ ...selectedSurah, nameArabic: e.target.value })
                         }
-                        className="w-full px-3 py-2 bg-[#041510] border border-[#d4af37]/30 rounded-xl text-xs text-[#f8f6f0] font-arabic focus:outline-none focus:border-[#d4af37] dir-rtl"
+                        className="w-full px-3 py-2 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-xs text-[var(--text-primary)] font-arabic focus:outline-none focus:border-[var(--accent-primary)] dir-rtl"
                       />
                     </div>
 
                     <div>
-                      <label className="text-[#8fa89e] block mb-1">Audio URL (Firebase Storage download URL):</label>
+                      <label className="text-[var(--text-muted)] block mb-1">Audio URL (Firebase Storage):</label>
                       <input
                         type="text"
                         value={selectedSurah.audioUrl || ''}
@@ -923,18 +1068,18 @@ export const AdminView: React.FC = () => {
                           })
                         }
                         placeholder="https://firebasestorage.googleapis.com/..."
-                        className="w-full px-3 py-2 bg-[#041510] border border-[#d4af37]/30 rounded-xl font-mono text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
+                        className="w-full px-3 py-2 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl font-mono text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
                       />
                     </div>
 
                     <div>
-                      <label className="text-[#8fa89e] block mb-1">Audio holati:</label>
+                      <label className="text-[var(--text-muted)] block mb-1">Audio holati:</label>
                       <select
                         value={selectedSurah.audioStatus}
                         onChange={(e) =>
                           setSelectedSurah({ ...selectedSurah, audioStatus: e.target.value as any })
                         }
-                        className="w-full px-3 py-2 bg-[#041510] border border-[#d4af37]/30 rounded-xl text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37] cursor-pointer"
+                        className="w-full px-3 py-2 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] cursor-pointer"
                       >
                         <option value="missing">Audio kutilmoqda (missing)</option>
                         <option value="uploaded_unverified">Yuklangan, tekshirilmoqda (uploaded_unverified)</option>
@@ -942,12 +1087,12 @@ export const AdminView: React.FC = () => {
                       </select>
                     </div>
 
-                    <div className="pt-2">
-                      <label className="flex items-center justify-between p-3 rounded-xl bg-[#041510] border border-[#d4af37]/20 cursor-pointer hover:border-[#d4af37]/40 transition-colors">
+                    <div className="pt-1">
+                      <label className="flex items-center justify-between p-3 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] cursor-pointer hover:border-[var(--border-strong)] transition-colors">
                         <div>
-                          <span className="font-bold text-[#f8f6f0] block">Omma uchun nashr etish</span>
-                          <span className="text-[10px] text-[#8fa89e]">
-                            Foydalanuvchilar ilovada ushbu surani ko'ra oladi
+                          <span className="font-bold text-[var(--text-primary)] block">Omma uchun nashr etish</span>
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            Foydalanuvchilar ilovada ushbu surani ko&apos;ra oladi
                           </span>
                         </div>
                         <input
@@ -956,27 +1101,29 @@ export const AdminView: React.FC = () => {
                           onChange={(e) =>
                             setSelectedSurah({ ...selectedSurah, isPublished: e.target.checked })
                           }
-                          className="w-5 h-5 rounded accent-[#d4af37]"
+                          className="w-5 h-5 rounded accent-[var(--accent-primary)]"
                         />
                       </label>
                     </div>
                   </div>
 
-                  <div className="pt-3 border-t border-[#d4af37]/20 flex items-center gap-2">
+                  <div className="pt-3 border-t border-[var(--border-subtle)] flex items-center gap-2">
                     <button
+                      type="button"
                       onClick={handleSaveSurah}
-                      className="flex-1 py-2.5 rounded-xl bg-[#d4af37] text-[#041510] font-bold text-xs flex items-center justify-center gap-1.5 hover:bg-[#f3e5ab] transition-colors shadow-md"
+                      className="flex-1 min-h-[40px] py-2 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-xs flex items-center justify-center gap-1.5 hover:opacity-92 transition-opacity"
                     >
                       <Save className="w-4 h-4" />
-                      <span>Firestore'ga saqlash</span>
+                      <span>Firestore&apos;ga saqlash</span>
                     </button>
 
                     <button
+                      type="button"
                       onClick={() => {
                         setSyncSurahNumber(selectedSurah.number);
                         setActiveTab('sync_studio');
                       }}
-                      className="py-2.5 px-3 rounded-xl bg-[#124e3b] text-[#f3e5ab] font-bold text-xs flex items-center gap-1.5 hover:bg-[#d4af37] hover:text-[#041510] transition-colors"
+                      className="min-h-[40px] py-2 px-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-[var(--text-primary)] font-bold text-xs flex items-center gap-1.5 hover:border-[var(--accent-primary)] transition-colors"
                     >
                       <Sliders className="w-4 h-4" />
                       <span>Sinxronlash</span>
@@ -984,8 +1131,8 @@ export const AdminView: React.FC = () => {
                   </div>
                 </>
               ) : (
-                <div className="py-20 text-center text-[#8fa89e] text-xs">
-                  Tahrirlash va audio yuklash uchun chap tarafdagi ro'yxatdan surani tanlang.
+                <div className="py-20 text-center text-[var(--text-muted)] text-xs">
+                  Tahrirlash va audio yuklash uchun chap tarafdagi ro&apos;yxatdan surani tanlang.
                 </div>
               )}
             </div>
@@ -993,21 +1140,20 @@ export const AdminView: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 2: AYAH AUDIO TIMESTAMP SYNCHRONIZER STUDIO */}
+      {/* TAB 2: AYAH AUDIO TIMESTAMP SYNCHRONIZER & TRANSLATION EDITOR */}
       {activeTab === 'sync_studio' && (
         <div className="space-y-4">
-          <div className="bg-[#061d15] border border-[#d4af37]/30 rounded-2xl p-4 sm:p-5 shadow-xl space-y-4">
-            
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#d4af37]/20">
+          <div className="surface-card rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
               <div className="flex items-center gap-2">
-                <span className="text-xs text-[#8fa89e]">Sura:</span>
+                <span className="text-xs text-[var(--text-muted)]">Sura:</span>
                 <select
                   value={syncSurahNumber}
                   onChange={(e) => setSyncSurahNumber(Number(e.target.value))}
-                  className="bg-[#041510] border border-[#d4af37]/30 rounded-xl px-3 py-1.5 text-xs text-[#f8f6f0] font-bold focus:outline-none cursor-pointer"
+                  className="bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl px-3 py-2 text-xs text-[var(--text-primary)] font-bold focus:outline-none cursor-pointer"
                 >
                   {surahs.map((s) => (
-                    <option key={s.number} value={s.number} className="bg-[#061d15]">
+                    <option key={s.number} value={s.number}>
                       {s.number}. {s.nameUzbek} ({s.nameArabic}) — {s.ayahCount} oyat
                     </option>
                   ))}
@@ -1020,323 +1166,379 @@ export const AdminView: React.FC = () => {
                     ref={studioAudioRef}
                     src={syncTargetSurah.audioUrl}
                     controls
-                    className="h-8 max-w-xs"
+                    className="h-9 max-w-xs"
                   />
-                  <span className="text-xs font-mono text-[#d4af37]">
+                  <span className="text-xs font-mono text-[var(--text-accent)] font-semibold">
                     {studioAudioCurrentTime.toFixed(2)}s ({Math.round(studioAudioCurrentTime * 1000)}ms)
                   </span>
                 </div>
               ) : (
-                <div className="text-xs text-amber-300 bg-amber-950/60 px-3 py-1.5 rounded-xl border border-amber-500/20">
-                  Ushbu sura uchun audio link mavjud emas. Avval 1-tabda audio faylni yuklang.
+                <div className="text-xs text-[var(--state-warning)] bg-[var(--state-warning-bg)] px-3 py-2 rounded-xl border border-[var(--state-warning)]/25">
+                  Audio fayl yuklanmagan — matn va tarjimani tahrirlashingiz mumkin, sinxronlash uchun 1-tabda MP3 yuklang.
                 </div>
               )}
             </div>
 
-            {/* Ayahs List */}
-            <div className="space-y-3 max-h-[500px] overflow-y-auto pr-1">
-              <div className="text-[11px] text-[#8fa89e] flex items-center justify-between pb-1">
-                <span>Audioni tinglang va tegishli tugmani bosing:</span>
-                <span>Jami: {syncAyahs.length} ta oyat</span>
+            {/* Ayahs List (Timestamps + Inline Uzbek Translation Editor) */}
+            <div className="space-y-3 max-h-[540px] overflow-y-auto pr-1">
+              <div className="text-xs text-[var(--text-muted)] flex items-center justify-between pb-1">
+                <span>Har bir oyatning aniq boshlanish/tugash vaqtini belgilang va o&apos;zbekcha tarjimasini tahrirlang:</span>
+                <span className="font-mono">Jami: {syncAyahs.length} oyat</span>
               </div>
 
               {syncAyahs.map((ayah, idx) => (
                 <div
                   key={ayah.id}
-                  className="p-3 rounded-xl bg-[#041510] border border-[#d4af37]/20 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 text-xs"
+                  className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-2.5 text-xs"
                 >
-                  <div className="flex items-center gap-2">
-                    <span className="w-6 h-6 rounded-full bg-[#124e3b] text-[#d4af37] flex items-center justify-center font-bold text-[11px] flex-shrink-0">
-                      {ayah.ayahNumber}
-                    </span>
-                    <p className="font-arabic text-sm text-[#f8f6f0] max-w-md truncate">
-                      {ayah.textArabic}
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
-                    <div className="flex items-center gap-1 bg-[#061d15] px-2 py-1 rounded-lg border border-[#d4af37]/20">
-                      <span className="text-[10px] text-[#8fa89e]">Boshlanishi:</span>
-                      <input
-                        type="number"
-                        value={ayah.startMs ?? ''}
-                        onChange={(e) => {
-                          const updated = [...syncAyahs];
-                          updated[idx].startMs = e.target.value ? Number(e.target.value) : null;
-                          setSyncAyahs(updated);
-                        }}
-                        className="w-16 bg-[#041510] text-center font-mono text-xs text-[#d4af37] border-b border-[#d4af37]/40 focus:outline-none"
-                        placeholder="0"
-                      />
-                      <span className="text-[10px] text-[#8fa89e]">ms</span>
-                      <button
-                        onClick={() => markAyahTime(idx, 'start')}
-                        className="px-1.5 py-0.5 rounded bg-[#124e3b] text-[#f3e5ab] text-[10px] hover:bg-[#d4af37] hover:text-[#041510]"
-                      >
-                        Hozirgi
-                      </button>
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-7 h-7 rounded-full bg-[var(--accent-primary-soft)] text-[var(--text-accent)] flex items-center justify-center font-bold text-xs flex-shrink-0">
+                        {ayah.ayahNumber}
+                      </span>
+                      <p className="font-arabic text-base text-[var(--text-primary)] dir-rtl truncate max-w-xl">
+                        {ayah.textArabic}
+                      </p>
                     </div>
 
-                    <div className="flex items-center gap-1 bg-[#061d15] px-2 py-1 rounded-lg border border-[#d4af37]/20">
-                      <span className="text-[10px] text-[#8fa89e]">Tugashi:</span>
-                      <input
-                        type="number"
-                        value={ayah.endMs ?? ''}
-                        onChange={(e) => {
-                          const updated = [...syncAyahs];
-                          updated[idx].endMs = e.target.value ? Number(e.target.value) : null;
-                          setSyncAyahs(updated);
-                        }}
-                        className="w-16 bg-[#041510] text-center font-mono text-xs text-[#d4af37] border-b border-[#d4af37]/40 focus:outline-none"
-                        placeholder="0"
-                      />
-                      <span className="text-[10px] text-[#8fa89e]">ms</span>
-                      <button
-                        onClick={() => markAyahTime(idx, 'end')}
-                        className="px-1.5 py-0.5 rounded bg-[#124e3b] text-[#f3e5ab] text-[10px] hover:bg-[#d4af37] hover:text-[#041510]"
-                      >
-                        Hozirgi
-                      </button>
-                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <div className="flex items-center gap-1 bg-[var(--bg-surface)] px-2 py-1 rounded-lg border border-[var(--border-subtle)]">
+                        <span className="text-[11px] text-[var(--text-muted)]">Bosh:</span>
+                        <input
+                          type="number"
+                          value={ayah.startMs ?? ''}
+                          onChange={(e) => {
+                            const updated = [...syncAyahs];
+                            updated[idx] = {
+                              ...updated[idx],
+                              startMs: e.target.value ? Number(e.target.value) : null,
+                            };
+                            setSyncAyahs(updated);
+                          }}
+                          className="w-16 bg-transparent text-center font-mono text-xs text-[var(--text-accent)] border-b border-[var(--border-default)] focus:outline-none"
+                          placeholder="0"
+                        />
+                        <span className="text-[10px] text-[var(--text-muted)]">ms</span>
+                        <button
+                          type="button"
+                          onClick={() => markAyahTime(idx, 'start')}
+                          className="px-2 py-0.5 rounded bg-[var(--accent-primary-soft)] text-[var(--text-accent)] text-[11px] font-semibold hover:bg-[var(--accent-primary)] hover:text-[var(--text-on-accent)]"
+                        >
+                          Hozirgi
+                        </button>
+                      </div>
 
-                    {ayah.startMs !== null && studioAudioRef.current && (
-                      <button
-                        onClick={() => {
-                          if (studioAudioRef.current && ayah.startMs !== null) {
-                            studioAudioRef.current.currentTime = ayah.startMs / 1000;
-                            studioAudioRef.current.play();
-                          }
-                        }}
-                        className="p-1.5 rounded-lg bg-[#061d15] hover:bg-[#d4af37] text-[#8fa89e] hover:text-[#041510] border border-[#d4af37]/20"
-                      >
-                        <Play className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+                      <div className="flex items-center gap-1 bg-[var(--bg-surface)] px-2 py-1 rounded-lg border border-[var(--border-subtle)]">
+                        <span className="text-[11px] text-[var(--text-muted)]">Tug:</span>
+                        <input
+                          type="number"
+                          value={ayah.endMs ?? ''}
+                          onChange={(e) => {
+                            const updated = [...syncAyahs];
+                            updated[idx] = {
+                              ...updated[idx],
+                              endMs: e.target.value ? Number(e.target.value) : null,
+                            };
+                            setSyncAyahs(updated);
+                          }}
+                          className="w-16 bg-transparent text-center font-mono text-xs text-[var(--text-accent)] border-b border-[var(--border-default)] focus:outline-none"
+                          placeholder="0"
+                        />
+                        <span className="text-[10px] text-[var(--text-muted)]">ms</span>
+                        <button
+                          type="button"
+                          onClick={() => markAyahTime(idx, 'end')}
+                          className="px-2 py-0.5 rounded bg-[var(--accent-primary-soft)] text-[var(--text-accent)] text-[11px] font-semibold hover:bg-[var(--accent-primary)] hover:text-[var(--text-on-accent)]"
+                        >
+                          Hozirgi
+                        </button>
+                      </div>
+
+                      {ayah.startMs !== null && studioAudioRef.current && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (studioAudioRef.current && ayah.startMs !== null) {
+                              studioAudioRef.current.currentTime = ayah.startMs / 1000;
+                              studioAudioRef.current.play();
+                            }
+                          }}
+                          className="p-1.5 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--accent-primary)] text-[var(--text-secondary)] hover:text-[var(--text-on-accent)] border border-[var(--border-subtle)]"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
+
+                  {/* Inline Uzbek Translation & Note Editor */}
+                  <input
+                    type="text"
+                    value={ayah.textUzbek}
+                    onChange={(e) => {
+                      const updated = [...syncAyahs];
+                      updated[idx] = { ...updated[idx], textUzbek: e.target.value };
+                      setSyncAyahs(updated);
+                    }}
+                    placeholder="O'zbekcha ma'nolar tarjimasi..."
+                    className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] focus:text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
                 </div>
               ))}
             </div>
 
-            <div className="pt-3 border-t border-[#d4af37]/20 flex items-center justify-between">
-              <span className="text-xs text-[#8fa89e]">
-                Oyatlar Firestore subcollection'ga yoziladi.
+            <div className="pt-3 border-t border-[var(--border-subtle)] flex items-center justify-between">
+              <span className="text-xs text-[var(--text-muted)]">
+                Tasdiqlangan vaqtlar va tarjima tahrirlari Firestore subcollection&apos;ga yoziladi.
               </span>
 
               <button
+                type="button"
                 onClick={handleSaveAyahTimestamps}
-                className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#b8952b] text-[#041510] font-bold text-xs flex items-center gap-2 hover:opacity-95"
+                className="min-h-[40px] px-5 py-2 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-xs flex items-center gap-2 hover:opacity-92"
               >
                 <Save className="w-4 h-4" />
-                <span>Firestore'ga saqlash</span>
+                <span>Firestore&apos;ga saqlash</span>
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* TAB 3: FIREBASE & BACKUP */}
+      {/* TAB 3: AUTOMATIC CLOUD RUN / FIREBASE DIAGNOSTICS & BACKUP */}
       {activeTab === 'firebase_backup' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
           
-          <div className="bg-[#061d15] border border-[#d4af37]/30 rounded-2xl p-5 shadow-xl space-y-4">
-            <div className="flex items-center justify-between border-b border-[#d4af37]/20 pb-3">
-              <div className="flex items-center gap-2">
-                <Database className="w-5 h-5 text-[#d4af37]" />
+          <div className="lg:col-span-3 surface-card rounded-2xl p-5 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3.5">
+              <div className="flex items-center gap-2.5">
+                <Server className="w-5 h-5 text-[var(--text-accent)]" />
                 <div>
-                  <h3 className="text-sm font-bold text-[#f8f6f0]">
-                    Firebase Firestore & Storage Sozlamalari
+                  <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                    Avtomatik Firebase &amp; Cloud Run Diagnostikasi
                   </h3>
-                  <p className="text-[11px] text-[#8fa89e]">
-                    Bulutli xizmatlar kalitlari va manba ustuvorligi
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Qo&apos;lda kalit kiritish talab qilinmaydi — ADC va IAM holati jonli kuzatiladi
                   </p>
                 </div>
               </div>
 
-              {/* Source Badge */}
-              <span
-                className={`text-[10px] px-2.5 py-1 rounded-full font-semibold border ${
-                  activeConfigSource === 'environment'
-                    ? 'bg-emerald-950 text-emerald-300 border-emerald-500/40'
-                    : activeConfigSource === 'localStorage'
-                    ? 'bg-teal-950 text-teal-300 border-teal-500/40'
-                    : 'bg-amber-950 text-amber-300 border-amber-500/40'
-                }`}
+              <button
+                type="button"
+                onClick={handleRefreshDiagnostics}
+                disabled={isRunningDiagnostics}
+                className="min-h-[36px] px-3.5 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] text-xs font-bold flex items-center gap-1.5 hover:opacity-92 disabled:opacity-50"
               >
-                {activeConfigSource === 'environment'
-                  ? 'Manba: Environment (.env / Secrets)'
-                  : activeConfigSource === 'localStorage'
-                  ? 'Manba: localStorage'
-                  : 'Manba: Kiritilmagan'}
-              </span>
+                <RefreshCw className={`w-3.5 h-3.5 ${isRunningDiagnostics ? 'animate-spin' : ''}`} />
+                <span>{isRunningDiagnostics ? 'Tekshirilmoqda...' : 'Qayta tekshirish'}</span>
+              </button>
             </div>
 
-            {activeConfigError && (
-              <div className="p-3 rounded-xl bg-amber-950/70 border border-amber-500/40 text-amber-200 text-xs flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
-                <div>
-                  <span className="font-bold block">Konfiguratsiya holati:</span>
-                  <span className="text-[11px] leading-relaxed">{activeConfigError}</span>
+            {/* Key Infrastructure Status Matrix */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
+                <span className="text-[11px] text-[var(--text-muted)] block">Firebase Loyiha (Project ID)</span>
+                <p className="font-mono font-bold text-[var(--text-primary)]">
+                  {serverDiagnostics?.project.projectId || clientFirestoreStatus?.projectId || 'Aniqlanmagan'}
+                </p>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Database: <span className="font-mono">{serverDiagnostics?.project.firestoreDatabaseId || '(default)'}</span>
+                </p>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
+                <span className="text-[11px] text-[var(--text-muted)] block">Konfiguratsiya Manbasi</span>
+                <p className="font-bold text-[var(--text-accent)]">
+                  {CONFIG_SOURCE_LABELS[serverDiagnostics?.project.configSource || activeConfigSource]}
+                </p>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Oxirgi muvaffaqiyatli tekshiruv:{' '}
+                  <span className="font-mono">
+                    {serverDiagnostics?.lastSuccessfulCheckAt || lastDiagnosticRunAt
+                      ? new Date(
+                          serverDiagnostics?.lastSuccessfulCheckAt || lastDiagnosticRunAt || ''
+                        ).toLocaleTimeString()
+                      : 'Hali tasdiqlanmagan'}
+                  </span>
+                </p>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-[var(--text-muted)]">Cloud Run Runtime Identity (ADC)</span>
+                  <span
+                    className={`text-[11px] font-bold ${
+                      serverDiagnostics?.runtime.adcAvailable
+                        ? 'text-[var(--state-success)]'
+                        : 'text-[var(--state-warning)]'
+                    }`}
+                  >
+                    {serverDiagnostics?.runtime.adcAvailable ? 'Faol' : 'Fallback'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[var(--text-primary)] leading-relaxed">
+                  {serverDiagnostics?.runtime.adcDetail || 'Server diagnostikasi yuklanmoqda...'}
+                </p>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-[var(--text-muted)]">Sessiya &amp; Bekor Qilish (Revocation)</span>
+                  <span
+                    className={`text-[11px] font-bold ${
+                      serverDiagnostics?.sessionPersistence.restartSafe
+                        ? 'text-[var(--state-success)]'
+                        : 'text-[var(--state-warning)]'
+                    }`}
+                  >
+                    {serverDiagnostics?.sessionPersistence.mode || 'Tekshirilmoqda'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[var(--text-primary)] leading-relaxed">
+                  {serverDiagnostics?.sessionPersistence.detail || 'Sessiya saqlash mexanizmi tekshirilmoqda...'}
+                </p>
+              </div>
+            </div>
+
+            {/* Service Connectivity Checks */}
+            <div className="space-y-2 text-xs">
+              <h4 className="text-xs font-bold text-[var(--text-primary)]">
+                Firebase Xizmatlari Holati
+              </h4>
+              {[
+                {
+                  name: 'Firebase Authentication',
+                  ok: Boolean(serverDiagnostics?.services.firebaseAuth.ok),
+                  detail:
+                    serverDiagnostics?.services.firebaseAuth.detail ||
+                    'Google Identity ID token tekshiruvi faol.',
+                },
+                {
+                  name: 'Firestore (Server Admin + Client Probe)',
+                  ok: Boolean(
+                    serverDiagnostics?.services.firestore.ok || clientFirestoreStatus?.connected
+                  ),
+                  detail: clientFirestoreStatus?.connected
+                    ? `${clientFirestoreStatus.message}${
+                        serverDiagnostics ? ` · Server: ${serverDiagnostics.services.firestore.detail}` : ''
+                      }`
+                    : serverDiagnostics?.services.firestore.detail ||
+                      clientFirestoreStatus?.message ||
+                      activeConfigError ||
+                      'Firestore ulanishi tekshirilmoqda...',
+                },
+                {
+                  name: 'Firebase Storage',
+                  ok: Boolean(
+                    serverDiagnostics?.services.storage.ok && clientStorageStatus?.connected
+                  ),
+                  detail:
+                    clientStorageStatus?.message ||
+                    serverDiagnostics?.services.storage.detail ||
+                    'Storage bucket tekshirilmoqda...',
+                },
+              ].map((svc) => (
+                <div
+                  key={svc.name}
+                  className="p-3 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] flex items-start gap-2.5"
+                >
+                  {svc.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-[var(--state-success)] mt-0.5 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-[var(--state-warning)] mt-0.5 shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <span className="font-semibold text-[var(--text-primary)] block">{svc.name}</span>
+                    <span className="text-[11px] text-[var(--text-muted)] leading-relaxed break-words">
+                      {svc.detail}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* IAM Permission Diagnostics */}
+            {serverDiagnostics && serverDiagnostics.iamPermissions.length > 0 && (
+              <div className="space-y-2 text-xs">
+                <h4 className="text-xs font-bold text-[var(--text-primary)]">
+                  IAM Ruxsatlar Diagnostikasi (Minimal Zarur Rollar)
+                </h4>
+                <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)] overflow-hidden">
+                  {serverDiagnostics.iamPermissions.map((perm) => (
+                    <div key={perm.capability} className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            {perm.capability}
+                          </span>
+                          <span className="font-mono text-[11px] text-[var(--text-accent)]">
+                            {perm.role}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                          {perm.detail}
+                        </p>
+                      </div>
+                      <span
+                        className={`text-[11px] font-bold shrink-0 ${
+                          perm.status === 'ok'
+                            ? 'text-[var(--state-success)]'
+                            : perm.status === 'missing_permission'
+                            ? 'text-[var(--state-danger)]'
+                            : 'text-[var(--state-warning)]'
+                        }`}
+                      >
+                        {perm.status === 'ok'
+                          ? 'Tasdiqlangan'
+                          : perm.status === 'missing_permission'
+                          ? 'Ruxsat yetishmayapti'
+                          : perm.status === 'unconfigured'
+                          ? 'Kutilmoqda'
+                          : 'Xatolik'}
+                      </span>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
-
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="text-[#8fa89e] block mb-1">1. Firebase Project ID (VITE_FIREBASE_PROJECT_ID):</label>
-                <input
-                  type="text"
-                  placeholder="odiljon-qori-quran"
-                  value={firebaseConfig.projectId || ''}
-                  onChange={(e) =>
-                    setFirebaseConfig({ ...firebaseConfig, projectId: e.target.value.trim() })
-                  }
-                  className="w-full px-3 py-2 bg-[#041510] border border-[#d4af37]/30 rounded-xl font-mono text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
-                />
-              </div>
-
-              <div>
-                <label className="text-[#8fa89e] block mb-1">2. Firebase API Key (VITE_FIREBASE_API_KEY):</label>
-                <input
-                  type="password"
-                  placeholder="AIzaSy..."
-                  value={firebaseConfig.apiKey || ''}
-                  onChange={(e) =>
-                    setFirebaseConfig({ ...firebaseConfig, apiKey: e.target.value.trim() })
-                  }
-                  className="w-full px-3 py-2 bg-[#041510] border border-[#d4af37]/30 rounded-xl font-mono text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
-                />
-              </div>
-
-              <div>
-                <label className="text-[#8fa89e] block mb-1">3. Auth Domain (VITE_FIREBASE_AUTH_DOMAIN):</label>
-                <input
-                  type="text"
-                  placeholder="odiljon-qori-quran.firebaseapp.com"
-                  value={firebaseConfig.authDomain || ''}
-                  onChange={(e) =>
-                    setFirebaseConfig({ ...firebaseConfig, authDomain: e.target.value.trim() })
-                  }
-                  className="w-full px-3 py-2 bg-[#041510] border border-[#d4af37]/30 rounded-xl font-mono text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
-                />
-              </div>
-
-              <div>
-                <label className="text-[#8fa89e] block mb-1">4. Storage Bucket (VITE_FIREBASE_STORAGE_BUCKET):</label>
-                <input
-                  type="text"
-                  placeholder="odiljon-qori-quran.firebasestorage.app"
-                  value={firebaseConfig.storageBucket || ''}
-                  onChange={(e) =>
-                    setFirebaseConfig({ ...firebaseConfig, storageBucket: e.target.value.trim() })
-                  }
-                  className="w-full px-3 py-2 bg-[#041510] border border-[#d4af37]/30 rounded-xl font-mono text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
-                />
-              </div>
-
-              <div>
-                <label className="text-[#8fa89e] block mb-1">5. Messaging Sender ID (VITE_FIREBASE_MESSAGING_SENDER_ID):</label>
-                <input
-                  type="text"
-                  placeholder="123456789012"
-                  value={firebaseConfig.messagingSenderId || ''}
-                  onChange={(e) =>
-                    setFirebaseConfig({ ...firebaseConfig, messagingSenderId: e.target.value.trim() })
-                  }
-                  className="w-full px-3 py-2 bg-[#041510] border border-[#d4af37]/30 rounded-xl font-mono text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
-                />
-              </div>
-
-              <div>
-                <label className="text-[#8fa89e] block mb-1">6. App ID (VITE_FIREBASE_APP_ID):</label>
-                <input
-                  type="text"
-                  placeholder="1:123456789012:web:abcdef123456"
-                  value={firebaseConfig.appId || ''}
-                  onChange={(e) =>
-                    setFirebaseConfig({ ...firebaseConfig, appId: e.target.value.trim() })
-                  }
-                  className="w-full px-3 py-2 bg-[#041510] border border-[#d4af37]/30 rounded-xl font-mono text-xs text-[#f8f6f0] focus:outline-none focus:border-[#d4af37]"
-                />
-              </div>
-
-              <div className="flex items-center gap-2 pt-2">
-                <button
-                  onClick={handleSaveFirebaseConfig}
-                  disabled={isTestingDb}
-                  className="flex-1 py-2.5 rounded-xl bg-[#d4af37] text-[#041510] font-bold text-xs flex items-center justify-center gap-2 hover:bg-[#f3e5ab] transition-colors"
-                >
-                  {isTestingDb ? 'Tekshirilmoqda...' : 'Saqlash va Ulanishni Tekshirish'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleResetFirebaseConfig}
-                  title="Brauzer keshidagi sozlamalarni tozalab, environment (Secrets) qiymatlariga qaytish"
-                  className="py-2.5 px-3 rounded-xl bg-[#041510] hover:bg-rose-950/60 text-[#8fa89e] hover:text-rose-300 border border-[#d4af37]/20 text-xs font-semibold transition-colors"
-                >
-                  Keshni tozalash
-                </button>
-              </div>
-
-              {firestoreStatus && (
-                <div
-                  className={`p-3 rounded-xl border text-xs flex items-start gap-2 ${
-                    firestoreStatus.connected
-                      ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
-                      : 'bg-amber-950/60 border-amber-500/40 text-amber-200'
-                  }`}
-                >
-                  {firestoreStatus.connected ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 mt-0.5 flex-shrink-0" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
-                  )}
-                  <div>
-                    <span className="font-bold block">
-                      {firestoreStatus.connected ? "Firestore muvaffaqiyatli ulandi!" : "Ulanish xatosi:"}
-                    </span>
-                    <span>{firestoreStatus.message}</span>
-                  </div>
-                </div>
-              )}
-            </div>
           </div>
 
-          <div className="bg-[#061d15] border border-[#d4af37]/30 rounded-2xl p-5 shadow-xl space-y-4">
-            <div className="flex items-center gap-2 border-b border-[#d4af37]/20 pb-3">
-              <Download className="w-5 h-5 text-[#d4af37]" />
+          <div className="lg:col-span-2 surface-card rounded-2xl p-5 space-y-4">
+            <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] pb-3">
+              <Download className="w-5 h-5 text-[var(--text-accent)]" />
               <div>
-                <h3 className="text-sm font-bold text-[#f8f6f0]">
+                <h3 className="text-sm font-bold text-[var(--text-primary)]">
                   Zaxiralash va Tiklash (Disaster Recovery)
                 </h3>
-                <p className="text-[11px] text-[#8fa89e]">
-                  Ma'lumotlar yo'qolishidan 100% himoya
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Ma&apos;lumotlar yo&apos;qolishidan to&apos;liq himoya
                 </p>
               </div>
             </div>
 
             <div className="space-y-4 text-xs">
-              <p className="text-[#8fa89e] leading-relaxed">
+              <p className="text-[var(--text-muted)] leading-relaxed">
                 Tizimdagi barcha 114 sura, oyat matnlari, sinxron vaqtlar va sozlamalarni JSON formatida zaxira nusxa qilib yuklab olishingiz mumkin.
               </p>
 
               <button
+                type="button"
                 onClick={handleDownloadBackup}
-                className="w-full py-2.5 rounded-xl bg-[#124e3b] hover:bg-[#d4af37] text-[#f3e5ab] hover:text-[#041510] border border-[#d4af37]/30 font-bold flex items-center justify-center gap-2 transition-all shadow-md"
+                className="w-full min-h-[42px] py-2.5 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold flex items-center justify-center gap-2 hover:opacity-92 transition-opacity"
               >
                 <Download className="w-4 h-4" />
-                <span>To'liq Zaxira Faylini Yuklab Olish (JSON)</span>
+                <span>To&apos;liq Zaxira Faylini Yuklab Olish (JSON)</span>
               </button>
 
-              <div className="pt-3 border-t border-[#d4af37]/20 space-y-2">
-                <label className="text-xs font-bold text-[#f8f6f0] block">
+              <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
+                <label className="text-xs font-bold text-[var(--text-primary)] block">
                   Avvalgi zaxira nusxasini tiklash (Import):
                 </label>
                 <input
                   type="file"
                   accept=".json"
                   onChange={handleImportBackup}
-                  className="w-full text-xs text-[#8fa89e] file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-[#041510] file:text-[#d4af37] hover:file:bg-[#124e3b]"
+                  className="w-full text-xs text-[var(--text-secondary)] file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-[var(--bg-surface-muted)] file:text-[var(--text-accent)] cursor-pointer"
                 />
               </div>
             </div>
@@ -1346,17 +1548,17 @@ export const AdminView: React.FC = () => {
 
       {/* TAB 4: AUDIT LOGS */}
       {activeTab === 'logs' && (
-        <div className="bg-[#061d15] border border-[#d4af37]/30 rounded-2xl p-5 shadow-xl space-y-4">
-          <div className="flex items-center justify-between border-b border-[#d4af37]/20 pb-3">
+        <div className="surface-card rounded-2xl p-5 space-y-4">
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
             <div>
-              <h3 className="text-sm font-bold text-[#f8f6f0]">
-                Tizim o'zgarishlari jurnali (Audit Logs)
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                Tizim o&apos;zgarishlari jurnali (Audit Logs)
               </h3>
-              <p className="text-[11px] text-[#8fa89e]">
+              <p className="text-[11px] text-[var(--text-muted)]">
                 Barcha admin amallari, tahrirlar va zaxiralashlar xronologiyasi
               </p>
             </div>
-            <span className="text-xs text-[#d4af37] font-mono">
+            <span className="text-xs text-[var(--text-accent)] font-mono">
               {logs.length} ta yozuv
             </span>
           </div>
@@ -1366,90 +1568,38 @@ export const AdminView: React.FC = () => {
               {logs.map((log) => (
                 <div
                   key={log.id}
-                  className="p-3 rounded-xl bg-[#041510] border border-[#d4af37]/15 flex items-start justify-between gap-3 text-xs"
+                  className="p-3 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] flex items-start justify-between gap-3 text-xs"
                 >
                   <div>
                     <div className="flex items-center gap-2 mb-1">
-                      <span className="px-2 py-0.5 rounded bg-[#124e3b] text-[#d4af37] font-mono text-[10px] font-bold">
+                      <span className="px-2 py-0.5 rounded bg-[var(--accent-primary-soft)] text-[var(--text-accent)] font-mono text-[10px] font-bold">
                         {log.action}
                       </span>
-                      <span className="text-[11px] text-[#8fa89e]">
+                      <span className="text-[11px] text-[var(--text-muted)]">
                         {new Date(log.timestamp).toLocaleString()}
                       </span>
                     </div>
-                    <p className="text-[#f8f6f0]">{log.details}</p>
+                    <p className="text-[var(--text-primary)]">{log.details}</p>
                   </div>
-                  <span className="text-[10px] px-2 py-0.5 rounded bg-[#061d15] text-[#8fa89e] border border-[#d4af37]/20">
+                  <span className="text-[11px] text-[var(--text-muted)] font-mono shrink-0">
                     {log.actor}
                   </span>
                 </div>
               ))}
             </div>
           ) : (
-            <div className="py-12 text-center text-[#8fa89e] text-xs">
-              Hozircha tizim jurnali bo'sh.
+            <div className="py-12 text-center text-[var(--text-muted)] text-xs">
+              Hozircha tizim jurnali bo&apos;sh.
             </div>
           )}
         </div>
       )}
 
-      {/* TAB 5: PHASE 01 ADMIN INTERFACE DESIGN FOUNDATION */}
-      {activeTab === 'architecture' && (
-        <div className="space-y-4">
-          <div className="surface-card rounded-2xl p-6 space-y-2">
-            <h3 className="text-base font-bold text-[var(--text-primary)]">
-              Boshqaruv Markazi Ekotizim Arxitekturasi
-            </h3>
-            <p className="text-xs text-[var(--text-muted)] leading-relaxed max-w-2xl">
-              Mavjud 114 sura boshqaruvi, Firebase Storage audio yuklash, oyat sinxronlash, zaxira nusxalar va audit jurnali to'liq ishlamoqda. Quyidagi kengaytirilgan boshqaruv modullari 2-bosqich backend integratsiyasi uchun dizayn tizimiga tayyorlandi:
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {[
-              {
-                name: 'Qori Boshqaruvi',
-                status: 'Faol (Odiljon Qori)',
-                desc: 'Qori biografiyasi, rivoyat ma\'lumotlari va audio sifat standartlari.',
-              },
-              {
-                name: 'Sura va Audio Boshqaruvi',
-                status: 'Faol (Firebase)',
-                desc: '114 sura MP3 yuklash, almashtirish, davomiylik va nashr holati.',
-              },
-              {
-                name: 'Tarjimalar va Tafsir',
-                status: '2-bosqich rejasi',
-                desc: "Ko'p tilli tarjimalar va tasdiqlangan tafsir matnlarini tahrirlash.",
-              },
-              {
-                name: 'Foydalanuvchilar va Analitika',
-                status: '2-bosqich rejasi',
-                desc: 'Tinglash statistikasi, eng ko\'p o\'qilgan suralar va obunachilar tahlili.',
-              },
-              {
-                name: 'Bildirishnomalar Markazi',
-                status: '2-bosqich rejasi',
-                desc: 'Juma va Ramazon eslatmalari hamda yangi yuklangan tilovat xabarnomalari.',
-              },
-              {
-                name: 'Storage va Tizim Salomatligi',
-                status: 'Faol (Firestore Probe)',
-                desc: 'Firestore jonli ulanish tekshiruvi, kesh nazorati va JSON zaxira eksporti.',
-              },
-            ].map((mod) => (
-              <div key={mod.name} className="surface-card rounded-2xl p-5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <h4 className="text-sm font-bold text-[var(--text-primary)]">{mod.name}</h4>
-                  <span className="text-[11px] font-semibold text-[var(--text-accent)] shrink-0">
-                    {mod.status}
-                  </span>
-                </div>
-                <p className="text-xs text-[var(--text-muted)] leading-relaxed">{mod.desc}</p>
-              </div>
-            ))}
-          </div>
-        </div>
+      {/* TAB 5: ECOSYSTEM CMS & REAL ANALYTICS */}
+      {activeTab === 'cms_manage' && (
+        <AdminCmsPanel
+          onFeedback={(text, isError) => setFeedbackMessage({ text, isError })}
+        />
       )}
     </div>
   );

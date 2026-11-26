@@ -1,27 +1,42 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * ODILJON QORI QUR'ON - Single Permanent Administrator Authentication Client Service
+ * ODILJON QORI QUR'ON - Zero-Secrets Google Identity Admin Authentication Client
+ *
+ * - Authenticates the single permanent owner via Firebase Authentication (Google Sign-In).
+ * - Uses HttpOnly, Secure, SameSite=None; Partitioned session cookies managed by the server.
+ * - Zero passwords, zero session tokens in localStorage or sessionStorage.
+ * - Holds CSRF token strictly in JS memory for state-changing requests.
  */
 
-import { signInWithCustomToken, signOut } from 'firebase/auth';
-import { doc, setDoc } from 'firebase/firestore';
-import { auth, db, FIXED_ADMIN_UID } from './firebase';
-
-const SESSION_STORAGE_KEY = 'odiljon_qori_admin_session_v2';
+import { GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import { auth, isFirebaseActive, syncServerFirebaseConfig } from './firebase';
 
 export interface VerifiedAdminIdentity {
   uid: string;
-  username: string;
+  email: string;
+  displayName: string;
   role: 'admin';
   isActive: boolean;
   expiresAt: number;
-  firebaseAdminReady?: boolean;
-  firebaseDiagnostic?: string;
+  claimsApplied?: boolean;
+  claimsDiagnostic?: string;
+}
+
+export interface AdminAuthStatus {
+  authProvider: 'firebase-google';
+  firebaseConfigured: boolean;
+  configSource: 'adc-discovery' | 'applet-config' | 'environment' | 'none';
+  ownerConfigured: boolean;
+  bootstrapRequired: boolean;
+  bootstrapMethod: 'owner_email' | 'bootstrap_code' | 'locked';
+  discoveryMessage?: string;
 }
 
 export interface AdminLoginResult {
   authenticated: boolean;
+  bootstrapped?: boolean;
+  bootstrapRequired?: boolean;
   admin?: VerifiedAdminIdentity;
   error?: string;
   message?: string;
@@ -34,111 +49,248 @@ export interface AdminSessionCheckResult {
   error?: string;
 }
 
-function saveSessionToken(sessionToken: string, expiresAt: number): void {
-  localStorage.setItem(
-    SESSION_STORAGE_KEY,
-    JSON.stringify({
-      sessionToken,
-      expiresAt,
-    })
-  );
+export interface IamPermissionDiagnosticItem {
+  capability: string;
+  role: string;
+  status: 'ok' | 'missing_permission' | 'unconfigured' | 'error';
+  detail: string;
 }
 
-export function clearSessionToken(): void {
-  localStorage.removeItem(SESSION_STORAGE_KEY);
+export interface AdminServerDiagnostics {
+  checkedAt: string;
+  lastSuccessfulCheckAt: string | null;
+  runtime: {
+    environment: 'cloud-run' | 'local-development';
+    serviceName: string | null;
+    revision: string | null;
+    adcAvailable: boolean;
+    adcDetail: string;
+  };
+  project: {
+    projectId: string | null;
+    projectIdSource: string;
+    firestoreDatabaseId: string;
+    configSource: 'adc-discovery' | 'applet-config' | 'environment' | 'none';
+    webAppConfigured: boolean;
+    webAppDiscoveryMessage: string;
+  };
+  services: {
+    firebaseAdminSdk: { ok: boolean; detail: string };
+    firebaseAuth: { ok: boolean; detail: string };
+    firestore: { ok: boolean; detail: string };
+    storage: { ok: boolean; detail: string };
+  };
+  iamPermissions: IamPermissionDiagnosticItem[];
+  sessionPersistence: {
+    mode: 'firestore' | 'local-dev-file' | 'cloud-fail-closed-memory';
+    restartSafe: boolean;
+    detail: string;
+  };
 }
 
-function readStoredSession(): { sessionToken: string; expiresAt: number } | null {
+// In-memory CSRF token only (never written to localStorage or sessionStorage)
+let inMemoryCsrfToken: string | null = null;
+
+function setCsrfToken(token?: string | null): void {
+  inMemoryCsrfToken = typeof token === 'string' && token.trim() ? token.trim() : null;
+}
+
+export function getAdminCsrfHeaders(includeJson = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  if (includeJson) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (inMemoryCsrfToken) {
+    headers['X-CSRF-Token'] = inMemoryCsrfToken;
+  }
+  return headers;
+}
+
+function buildCsrfHeaders(includeJson = false): Record<string, string> {
+  return getAdminCsrfHeaders(includeJson);
+}
+
+/**
+ * Queries minimal public readiness status (whether Firebase Web App is discovered and
+ * whether one-time owner bootstrap is still pending).
+ */
+export async function getAdminAuthStatus(): Promise<AdminAuthStatus> {
   try {
-    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed.sessionToken !== 'string' || typeof parsed.expiresAt !== 'number') {
-      return null;
+    const resp = await fetch('/api/admin/status', {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
     }
-    return parsed;
+    return (await resp.json()) as AdminAuthStatus;
   } catch {
-    return null;
+    return {
+      authProvider: 'firebase-google',
+      firebaseConfigured: isFirebaseActive,
+      configSource: 'none',
+      ownerConfigured: false,
+      bootstrapRequired: false,
+      bootstrapMethod: 'locked',
+      discoveryMessage: 'Server holatini tekshirib bo‘lmadi.',
+    };
   }
 }
 
-/**
- * Synchronizes Firebase Client Auth using the server-issued Custom Token
- * and ensures the active administrator record exists in Firestore.
- */
-async function syncFirebaseCustomToken(
-  customToken: string | null | undefined,
-  username: string
-): Promise<void> {
-  if (!customToken || !auth) return;
+async function acquireVerifiedGoogleIdToken(): Promise<{
+  ok: boolean;
+  idToken?: string;
+  refreshClaims?: () => Promise<void>;
+  error?: string;
+}> {
+  if (!auth || !isFirebaseActive) {
+    await syncServerFirebaseConfig();
+  }
+
+  if (!auth || !isFirebaseActive) {
+    return {
+      ok: false,
+      error:
+        "Firebase Authentication ishga tushmagan. Cloud Run loyihasida Firebase Web App konfiguratsiyasi (ADC discovery yoki muhit parametrlari) mavjudligini tekshiring.",
+    };
+  }
 
   try {
-    const cred = await signInWithCustomToken(auth, customToken);
-    if (db && cred.user.uid === FIXED_ADMIN_UID) {
-      await setDoc(
-        doc(db, 'admins', FIXED_ADMIN_UID),
-        {
-          uid: FIXED_ADMIN_UID,
-          username,
-          role: 'admin',
-          isActive: true,
-          permanent: true,
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ).catch(() => {});
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    const credential = await signInWithPopup(auth, provider);
+    const idToken = await credential.user.getIdToken(true);
+
+    return {
+      ok: true,
+      idToken,
+      refreshClaims: async () => {
+        await credential.user.getIdToken(true).catch(() => {});
+      },
+    };
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    if (code === 'auth/popup-closed-by-user') {
+      return { ok: false, error: 'Google kirish oynasi foydalanuvchi tomonidan yopildi.' };
     }
-  } catch (err) {
-    console.warn('Firebase Custom Token sign-in notice:', err);
+    if (code === 'auth/popup-blocked') {
+      return {
+        ok: false,
+        error: "Brauzer Google kirish oynasini blokladi. Iltimos, ushbu sayt uchun pop-up ruxsatini yoqing.",
+      };
+    }
+    if (code === 'auth/unauthorized-domain') {
+      return {
+        ok: false,
+        error:
+          "Ushbu domen Firebase Authentication 'Authorized domains' ro'yxatiga qo'shilmagan. Firebase Console > Authentication > Settings bo'limidan domenni qo'shing.",
+      };
+    }
+    return {
+      ok: false,
+      error: `Google orqali kirishda xatolik: ${err?.message || code || "Noma'lum xato"}`,
+    };
   }
 }
 
 /**
- * Authenticates the single permanent administrator against the backend server (/api/admin/login).
- * Never exposes or stores plaintext passwords.
+ * One-time first-administrator owner bootstrap using verified Google identity.
+ * Permanently locks after the single owner is bound.
  */
-export async function loginPermanentAdmin(
-  username: string,
-  password: string
+export async function bootstrapPermanentAdminWithGoogle(
+  bootstrapCode?: string
 ): Promise<AdminLoginResult> {
-  const cleanUsername = username.trim();
-  if (!cleanUsername || !password) {
+  const googleAuth = await acquireVerifiedGoogleIdToken();
+  if (!googleAuth.ok || !googleAuth.idToken) {
+    return { authenticated: false, error: googleAuth.error };
+  }
+
+  try {
+    const resp = await fetch('/api/admin/bootstrap', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildCsrfHeaders(true),
+      body: JSON.stringify({
+        idToken: googleAuth.idToken,
+        bootstrapCode: bootstrapCode?.trim() || undefined,
+      }),
+    });
+
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data || data.authenticated !== true) {
+      if (auth?.currentUser) {
+        await signOut(auth).catch(() => {});
+      }
+      return {
+        authenticated: false,
+        error: data?.error || `Bootstrap rad etildi (HTTP ${resp.status}).`,
+      };
+    }
+
+    setCsrfToken(data.csrfToken);
+    if (googleAuth.refreshClaims) {
+      await googleAuth.refreshClaims();
+    }
+
+    return {
+      authenticated: true,
+      bootstrapped: true,
+      message: data.message || 'Bosh administrator muvaffaqiyatli biriktirildi.',
+      admin: {
+        uid: data.admin.uid,
+        email: data.admin.email,
+        displayName: data.admin.displayName,
+        role: 'admin',
+        isActive: true,
+        expiresAt: data.expiresAt,
+        claimsApplied: data.claimsApplied,
+        claimsDiagnostic: data.claimsDiagnostic,
+      },
+    };
+  } catch (err: any) {
     return {
       authenticated: false,
-      error: 'Foydalanuvchi nomi va parol kiritilishi shart.',
+      error: `Server bilan aloqa xatoligi: ${err?.message || 'Tarmoq xatosi'}`,
     };
+  }
+}
+
+/**
+ * Authenticates the already-bound single permanent owner via Google Sign-In.
+ * Any non-owner Google account is rejected server-side with 403 Forbidden.
+ */
+export async function signInAdminWithGoogle(): Promise<AdminLoginResult> {
+  const googleAuth = await acquireVerifiedGoogleIdToken();
+  if (!googleAuth.ok || !googleAuth.idToken) {
+    return { authenticated: false, error: googleAuth.error };
   }
 
   try {
     const resp = await fetch('/api/admin/login', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        username: cleanUsername,
-        password,
-      }),
+      credentials: 'include',
+      headers: buildCsrfHeaders(true),
+      body: JSON.stringify({ idToken: googleAuth.idToken }),
     });
 
     const data = await resp.json().catch(() => null);
 
     if (!resp.ok || !data || data.authenticated !== true) {
+      if (auth?.currentUser) {
+        await signOut(auth).catch(() => {});
+      }
       return {
         authenticated: false,
-        error:
-          data?.error ||
-          (resp.status === 401
-            ? "Foydalanuvchi nomi yoki maxfiy parol noto'g'ri."
-            : `Server bilan aloqa xatoligi (${resp.status}).`),
+        bootstrapRequired: Boolean(data?.bootstrapRequired),
+        error: data?.error || `Kirish rad etildi (HTTP ${resp.status}).`,
       };
     }
 
-    saveSessionToken(data.sessionToken, data.expiresAt);
-
-    // If Firebase Custom Token was minted by server, sign in on Firebase Client SDK
-    if (data.firebaseCustomToken) {
-      await syncFirebaseCustomToken(data.firebaseCustomToken, data.admin.username);
+    setCsrfToken(data.csrfToken);
+    if (googleAuth.refreshClaims) {
+      await googleAuth.refreshClaims();
     }
 
     return {
@@ -146,92 +298,54 @@ export async function loginPermanentAdmin(
       message: data.message || 'Tizimga muvaffaqiyatli kirdingiz.',
       admin: {
         uid: data.admin.uid,
-        username: data.admin.username,
+        email: data.admin.email,
+        displayName: data.admin.displayName,
         role: 'admin',
         isActive: true,
         expiresAt: data.expiresAt,
-        firebaseAdminReady: data.firebaseAdminReady,
-        firebaseDiagnostic: data.firebaseDiagnostic,
+        claimsApplied: data.claimsApplied,
+        claimsDiagnostic: data.claimsDiagnostic,
       },
     };
   } catch (err: any) {
     return {
       authenticated: false,
-      error: `Server bilan ulanishda xatolik yuz berdi: ${err?.message || 'Tarmoq xatosi'}`,
+      error: `Server bilan ulanishda xatolik: ${err?.message || 'Tarmoq xatosi'}`,
     };
   }
 }
 
 /**
- * Validates the current administrator session with the backend server (/api/admin/session).
- * Handles session expiry, revocation, and automatic Firebase Custom Token restoration on page refresh.
+ * Validates the current HttpOnly admin session cookie with the backend server.
  */
 export async function verifyPermanentAdminSession(): Promise<AdminSessionCheckResult> {
-  const stored = readStoredSession();
-  if (!stored) {
-    return {
-      authenticated: false,
-    };
-  }
-
-  if (Date.now() > stored.expiresAt) {
-    clearSessionToken();
-    if (auth?.currentUser) {
-      await signOut(auth).catch(() => {});
-    }
-    return {
-      authenticated: false,
-      expired: true,
-      error: 'Sessiya muddati tugadi. Iltimos, qaytadan tizimga kiring.',
-    };
-  }
-
   try {
-    const needsFbToken = Boolean(auth && auth.currentUser?.uid !== FIXED_ADMIN_UID);
-    const url = needsFbToken
-      ? '/api/admin/session?refreshFirebaseToken=1'
-      : '/api/admin/session';
-
-    const resp = await fetch(url, {
+    const resp = await fetch('/api/admin/session', {
       method: 'GET',
-      headers: {
-        Authorization: `Bearer ${stored.sessionToken}`,
-      },
+      credentials: 'include',
     });
 
     const data = await resp.json().catch(() => null);
-
     if (!resp.ok || !data || data.authenticated !== true) {
-      clearSessionToken();
-      if (auth?.currentUser) {
-        await signOut(auth).catch(() => {});
-      }
-      const isExpired = data?.reason === 'session_expired';
+      setCsrfToken(null);
+      const isExpired = data?.reason === 'expired';
       return {
         authenticated: false,
         expired: isExpired,
-        error:
-          data?.error ||
-          (isExpired
-            ? 'Sessiya muddati tugadi. Iltimos, qaytadan tizimga kiring.'
-            : undefined),
+        error: isExpired ? data?.error : undefined,
       };
     }
 
-    if (data.firebaseCustomToken && (!auth?.currentUser || auth.currentUser.uid !== FIXED_ADMIN_UID)) {
-      await syncFirebaseCustomToken(data.firebaseCustomToken, data.admin.username);
-    }
-
+    setCsrfToken(data.csrfToken);
     return {
       authenticated: true,
       admin: {
         uid: data.admin.uid,
-        username: data.admin.username,
+        email: data.admin.email,
+        displayName: data.admin.displayName,
         role: 'admin',
         isActive: true,
         expiresAt: data.expiresAt,
-        firebaseAdminReady: data.firebaseAdminReady,
-        firebaseDiagnostic: data.firebaseDiagnostic,
       },
     };
   } catch (err: any) {
@@ -243,26 +357,86 @@ export async function verifyPermanentAdminSession(): Promise<AdminSessionCheckRe
 }
 
 /**
- * Logs out the administrator, revokes the session on the server, and signs out of Firebase Auth.
+ * Logs out the administrator, persistently revokes the session on the server,
+ * and signs out of Firebase Client Auth.
  */
 export async function logoutPermanentAdmin(): Promise<void> {
-  const stored = readStoredSession();
-  clearSessionToken();
-
   try {
-    if (stored?.sessionToken) {
-      await fetch('/api/admin/logout', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${stored.sessionToken}`,
-        },
-      });
-    }
+    await fetch('/api/admin/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildCsrfHeaders(false),
+    });
   } catch {
-    // Ignore network error during logout
+    // Ignore transient network error
+  } finally {
+    setCsrfToken(null);
+    if (auth?.currentUser) {
+      await signOut(auth).catch(() => {});
+    }
   }
+}
 
-  if (auth?.currentUser) {
-    await signOut(auth).catch(() => {});
+/**
+ * Revokes ALL active admin sessions globally across all Cloud Run instances.
+ */
+export async function revokeAllAdminSessions(): Promise<{ success: boolean; message: string }> {
+  try {
+    const resp = await fetch('/api/admin/sessions/revoke-all', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildCsrfHeaders(false),
+    });
+    const data = await resp.json().catch(() => null);
+    setCsrfToken(null);
+    if (auth?.currentUser) {
+      await signOut(auth).catch(() => {});
+    }
+    if (!resp.ok) {
+      return {
+        success: false,
+        message: data?.error || 'Sessiyalarni bekor qilishda xatolik yuz berdi.',
+      };
+    }
+    return {
+      success: true,
+      message: data?.message || 'Barcha faol admin sessiyalari bekor qilindi.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      message: `Tarmoq xatosi: ${err?.message || "Noma'lum xato"}`,
+    };
+  }
+}
+
+/**
+ * Fetches server-side ADC, IAM, Firestore, Auth, and Storage diagnostics (admin-only).
+ */
+export async function fetchAdminDiagnostics(
+  forceRefresh = false
+): Promise<{ ok: boolean; data?: AdminServerDiagnostics; error?: string }> {
+  try {
+    const resp = await fetch(
+      forceRefresh ? '/api/admin/diagnostics/refresh' : '/api/admin/diagnostics',
+      {
+        method: forceRefresh ? 'POST' : 'GET',
+        credentials: 'include',
+        headers: forceRefresh ? buildCsrfHeaders(false) : undefined,
+      }
+    );
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data) {
+      return {
+        ok: false,
+        error: data?.error || `Diagnostika olinmadi (HTTP ${resp.status}).`,
+      };
+    }
+    return { ok: true, data: data as AdminServerDiagnostics };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: `Diagnostika so'rovi xatosi: ${err?.message || 'Tarmoq xatosi'}`,
+    };
   }
 }

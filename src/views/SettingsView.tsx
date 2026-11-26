@@ -1,7 +1,7 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * ODILJON QORI — Settings, 4-Mode Appearance Switcher, Profile & Accessibility
+ * ODILJON QORI — Settings, 4-Mode Appearance Switcher, Notifications Center & Accessibility
  */
 
 import React, { useState } from 'react';
@@ -11,6 +11,8 @@ import {
   Info,
   ShieldCheck,
   Bell,
+  BellRing,
+  Clock,
   User,
 } from 'lucide-react';
 import { useTheme, MushafSurfaceMode } from '../context/ThemeContext';
@@ -18,6 +20,11 @@ import { APPEARANCE_MODES, ARABIC_FONT_OPTIONS } from '../design-system/tokens';
 import { SurfaceCard, FeedbackBanner } from '../components/ui/DesignPrimitives';
 import { PrimaryRoute } from '../components/common/Header';
 import { triggerHaptic } from '../design-system/motion';
+import {
+  getNotificationPreferences,
+  saveNotificationPreferences,
+} from '../services/storageService';
+import type { NotificationPreferences } from '../types/quran';
 
 interface SettingsViewProps {
   onNavigateCabinet?: (tab: PrimaryRoute) => void;
@@ -45,18 +52,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
 
   const [confirmClearCache, setConfirmClearCache] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [dailyReminderEnabled, setDailyReminderEnabled] = useState<boolean>(() => {
-    return localStorage.getItem('odiljon_daily_reminder') === 'true';
-  });
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(() =>
+    getNotificationPreferences()
+  );
+  const [browserPermission, setBrowserPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : 'unsupported'
+  );
 
-  const handleToggleReminder = (enabled: boolean) => {
-    setDailyReminderEnabled(enabled);
-    localStorage.setItem('odiljon_daily_reminder', String(enabled));
-    setStatusMessage(
-      enabled
-        ? "Kunlik mutolaa eslatmasi mahalliy sozlamalarda saqlandi."
-        : "Kunlik mutolaa eslatmasi o'chirildi."
-    );
+  const updateNotifPref = <K extends keyof NotificationPreferences>(
+    key: K,
+    value: NotificationPreferences[K]
+  ) => {
+    setNotifPrefs((prev) => {
+      const next = { ...prev, [key]: value };
+      saveNotificationPreferences(next);
+      return next;
+    });
+    setStatusMessage('Bildirishnoma sozlamalari saqlandi.');
+  };
+
+  const handleRequestBrowserNotifications = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setStatusMessage("Ushbu brauzer tizim bildirishnomalarini qo'llab-quvvatlamaydi.");
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      setBrowserPermission(perm);
+      if (perm === 'granted') {
+        new Notification("ODILJON QORI — Eslatmalar faollashtirildi", {
+          body: `Kunlik Hifz va mutolaa eslatmasi (${notifPrefs.reminderTime}) tayyor.`,
+        });
+        setStatusMessage("Brauzer bildirishnomalari muvaffaqiyatli ruxsat etildi.");
+      } else {
+        setStatusMessage("Brauzer bildirishnomalariga ruxsat berilmadi. Brauzer sozlamalaridan yoqishingiz mumkin.");
+      }
+    } catch {
+      setStatusMessage("Bildirishnoma ruxsatini so'rashda xatolik yuz berdi.");
+    }
   };
 
   const handleClearCache = () => {
@@ -73,9 +108,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
         <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
           {(
             [
+              { id: 'profile', label: 'Profil va Statistika' },
               { id: 'favorites', label: 'Sevimlilar' },
               { id: 'history', label: 'Tinglash tarixi' },
-              { id: 'settings', label: 'Sozlamalar va Mavzu' },
+              { id: 'settings', label: 'Bildirishnomalar va Sozlamalar' },
               { id: 'admin', label: 'Boshqaruv Markazi' },
             ] as Array<{ id: PrimaryRoute; label: string }>
           ).map((item) => (
@@ -98,13 +134,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
       {/* Header */}
       <div className="space-y-1">
         <p className="text-xs font-semibold text-[var(--text-accent)]">
-          Shaxsiy kabinet · Ko'rinish va Qulaylik
+          Shaxsiy kabinet · Bildirishnomalar, Ko&apos;rinish va Qulaylik
         </p>
         <h1 className="text-2xl sm:text-3xl font-extrabold text-[var(--text-primary)]">
-          Ilova Sozlamalari
+          Bildirishnomalar va Ilova Sozlamalari
         </h1>
         <p className="text-sm text-[var(--text-muted)]">
-          To'rt xil vizual mavzu, Qur'on xati, mutolaa rejimi va animatsiya sozlamalari
+          Eslatmalar jadvali, to&apos;rt xil vizual mavzu, Qur&apos;on xati va mutolaa sozlamalari
         </p>
       </div>
 
@@ -116,14 +152,112 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
         />
       )}
 
-      {/* 1. Four Coordinated Appearance Modes */}
+      {/* 1. Notifications & Reminders Center */}
+      <SurfaceCard elevated padding="md" className="space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <p className="text-xs font-semibold text-[var(--text-accent)] inline-flex items-center gap-1.5">
+              <BellRing className="w-3.5 h-3.5" />
+              <span>Bildirishnomalar markazi</span>
+            </p>
+            <h2 className="text-base font-bold text-[var(--text-primary)]">
+              Namoz, Hifz va kunlik mutolaa eslatmalari
+            </h2>
+            <p className="text-xs text-[var(--text-muted)]">
+              Brauzer holati:{' '}
+              <strong className="text-[var(--text-primary)]">
+                {browserPermission === 'granted'
+                  ? 'Ruxsat berilgan'
+                  : browserPermission === 'denied'
+                  ? 'Bloklangan'
+                  : browserPermission === 'unsupported'
+                  ? "Qo'llab-quvvatlanmaydi"
+                  : "So'ralmagan"}
+              </strong>
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleRequestBrowserNotifications}
+            disabled={browserPermission === 'unsupported'}
+            className="min-h-[40px] px-4 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] text-xs font-bold inline-flex items-center gap-2 tactile-press disabled:opacity-50"
+          >
+            <Bell className="w-3.5 h-3.5" />
+            <span>
+              {browserPermission === 'granted'
+                ? 'Sinov bildirishnomasini yuborish'
+                : 'Brauzer ruxsatini yoqish'}
+            </span>
+          </button>
+        </div>
+
+        <div className="divide-y divide-[var(--border-subtle)] pt-1">
+          {[
+            {
+              key: 'prayerReminders' as const,
+              title: 'Namoz vaqtlari eslatmasi',
+              desc: 'Tanlangan shahringiz bo‘yicha keyingi namoz kirishidan oldin eslatish',
+            },
+            {
+              key: 'hifzReviewReminder' as const,
+              title: "Hifz va Muroja'a takrorlash eslatmasi",
+              desc: "Muddati yetgan suralarni o'z vaqtida takrorlash haqida xabar",
+            },
+            {
+              key: 'dailyWirdReminder' as const,
+              title: "Kunlik Qur'on mutolaasi (Vird)",
+              desc: "Har kuni belgilangan soatda mutolaa qilishni yodga solish",
+            },
+            {
+              key: 'quietHoursEnabled' as const,
+              title: 'Tungi sokin soatlar (23:00 — 04:30)',
+              desc: 'Tungi vaqtda ortiqcha bildirishnomalarni vaqtincha cheklash',
+            },
+          ].map((item) => (
+            <label
+              key={item.key}
+              className="py-3 flex items-center justify-between gap-4 cursor-pointer"
+            >
+              <div>
+                <span className="text-sm font-semibold text-[var(--text-primary)] block">
+                  {item.title}
+                </span>
+                <span className="text-xs text-[var(--text-muted)]">{item.desc}</span>
+              </div>
+              <input
+                type="checkbox"
+                checked={notifPrefs[item.key]}
+                onChange={(e) => updateNotifPref(item.key, e.target.checked)}
+                className="w-5 h-5 rounded accent-[var(--accent-primary)] shrink-0"
+              />
+            </label>
+          ))}
+        </div>
+
+        <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+            <Clock className="w-4 h-4 text-[var(--text-accent)]" />
+            <span>Asosiy kunlik eslatma vaqti:</span>
+          </div>
+          <input
+            type="time"
+            aria-label="Kunlik eslatma vaqti"
+            value={notifPrefs.reminderTime}
+            onChange={(e) => updateNotifPref('reminderTime', e.target.value)}
+            className="min-h-[40px] px-3 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-sm font-mono tabular-nums text-[var(--text-primary)]"
+          />
+        </div>
+      </SurfaceCard>
+
+      {/* 2. Four Coordinated Appearance Modes */}
       <SurfaceCard padding="md" className="space-y-4">
         <div>
           <h2 className="text-base font-bold text-[var(--text-primary)]">
-            Ko'rinish rejimi (4 xil mavzu)
+            Ko&apos;rinish rejimi (4 xil mavzu)
           </h2>
           <p className="text-xs text-[var(--text-muted)] mt-0.5">
-            O'zgarishlar oq miltillashsiz darhol barcha sahifalarga qo'llanadi
+            O&apos;zgarishlar oq miltillashsiz darhol barcha sahifalarga qo&apos;llanadi
           </p>
         </div>
 
@@ -172,14 +306,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
         </div>
       </SurfaceCard>
 
-      {/* 2. Quran Typography & Mushaf Reading Comfort */}
+      {/* 3. Quran Typography & Mushaf Reading Comfort */}
       <SurfaceCard padding="md" className="space-y-5">
         <div>
           <h2 className="text-base font-bold text-[var(--text-primary)]">
-            Qur'on xati va Mushaf ko'rinishi
+            Qur&apos;on xati va Mushaf ko&apos;rinishi
           </h2>
           <p className="text-xs text-[var(--text-muted)] mt-0.5">
-            Harakatlar, ligaturalar va satr oralig'i mukammal ko'rinishi uchun optimallashtirilgan
+            Harakatlar, ligaturalar va satr oralig&apos;i mukammal ko&apos;rinishi uchun optimallashtirilgan
           </p>
         </div>
 
@@ -213,7 +347,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[var(--border-subtle)]">
           <div className="space-y-2">
-            <p className="text-xs font-semibold text-[var(--text-muted)]">Matn o'lchami</p>
+            <p className="text-xs font-semibold text-[var(--text-muted)]">Matn o&apos;lchami</p>
             <div className="grid grid-cols-3 gap-2">
               {(['normal', 'large', 'xlarge'] as const).map((sz) => (
                 <button
@@ -261,10 +395,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
         </div>
       </SurfaceCard>
 
-      {/* 3. Reading, Motion & Notification Preferences */}
+      {/* 4. Reading & Accessibility Preferences */}
       <SurfaceCard padding="md" className="space-y-3">
         <h2 className="text-base font-bold text-[var(--text-primary)] mb-1">
-          Mutolaa, Harakat va Bildirishnomalar
+          Mutolaa va Harakat Sozlamalari
         </h2>
 
         <div className="divide-y divide-[var(--border-subtle)]">
@@ -276,7 +410,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
               onChange: setShowTranslation,
             },
             {
-              title: 'Lotincha transkripsiyani ko\'rsatish',
+              title: "Lotincha transkripsiyani ko'rsatish",
               desc: "O'qishni o'rganayotganlar uchun talaffuz yordamchisi",
               checked: showTransliteration,
               onChange: setShowTransliteration,
@@ -292,12 +426,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
               desc: "Past quvvatli qurilmalar va sokin harakat uchun soddalashtirilgan o'tishlar",
               checked: reducedMotion,
               onChange: setReducedMotion,
-            },
-            {
-              title: 'Kunlik mutolaa eslatmasi',
-              desc: 'Kunlik Qur\'on o\'qish va muroja\'a maqsadlari uchun eslatma holati',
-              checked: dailyReminderEnabled,
-              onChange: handleToggleReminder,
             },
           ].map((item) => (
             <label
@@ -321,7 +449,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
         </div>
       </SurfaceCard>
 
-      {/* 4. Profile, Admin Link & Platform Attribution */}
+      {/* 5. Profile Link, Admin Access & Cache Controls */}
       <SurfaceCard padding="md" className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-[var(--border-subtle)]">
           <div className="flex items-center gap-3">
@@ -329,22 +457,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
               <User className="w-5 h-5" />
             </div>
             <div>
-              <p className="text-sm font-bold text-[var(--text-primary)]">Foydalanuvchi profili</p>
+              <p className="text-sm font-bold text-[var(--text-primary)]">Shaxsiy kabinet va Boshqaruv</p>
               <p className="text-xs text-[var(--text-muted)]">
-                Sozlamalar, xatcho'plar va Hifz holati qurilmangizda xavfsiz saqlanadi
+                Statistika, bulutli sinxronlash va administrator boshqaruv markazi
               </p>
             </div>
           </div>
 
           {onNavigateCabinet && (
-            <button
-              type="button"
-              onClick={() => onNavigateCabinet('admin')}
-              className="min-h-[40px] px-4 rounded-xl bg-[var(--bg-surface-muted)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-default)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-2"
-            >
-              <ShieldCheck className="w-4 h-4 text-[var(--text-accent)]" />
-              <span>Boshqaruv Markazi (Admin)</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigateCabinet('profile')}
+                className="min-h-[40px] px-4 rounded-xl bg-[var(--bg-surface-muted)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-default)] text-xs font-semibold text-[var(--text-primary)]"
+              >
+                Profil va Statistika
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateCabinet('admin')}
+                className="min-h-[40px] px-4 rounded-xl bg-[var(--bg-surface-muted)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-default)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-2"
+              >
+                <ShieldCheck className="w-4 h-4 text-[var(--text-accent)]" />
+                <span>Boshqaruv Markazi</span>
+              </button>
+            </div>
           )}
         </div>
 
@@ -352,16 +489,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onNavigateCabinet })
           <Info className="w-4 h-4 text-[var(--text-accent)] shrink-0 mt-0.5" />
           <p>
             <strong className="text-[var(--text-primary)]">ODILJON QORI</strong> — 114 sura,
-            Usmoniy xatdagi asl Qur'oni Karim matni va oyatma-oyat audio sinxronizatsiyaga ega
-            mustaqil raqamli Qur'on ekotizimi.
+            Usmoniy xatdagi asl Qur&apos;oni Karim matni, oyatma-oyat audio sinxronizatsiya, Hifz,
+            Namoz vaqtlari va AI ilmiy yordamchiga ega mustaqil raqamli Qur&apos;on ekotizimi.
           </p>
         </div>
 
         <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-muted)]">
-          <span className="inline-flex items-center gap-1.5">
-            <Bell className="w-3.5 h-3.5 text-[var(--text-accent)]" />
-            <span>Mustaqil nashr · 1-bosqich Dizayn Tizimi</span>
-          </span>
+          <span>ODILJON QORI · 2026 Premium Ekotizim</span>
 
           {confirmClearCache ? (
             <div className="flex items-center gap-2">

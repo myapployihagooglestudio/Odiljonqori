@@ -22,6 +22,7 @@ import {
   Moon,
   Sparkles,
   Monitor,
+  User,
 } from 'lucide-react';
 import { PrimaryRoute } from './Header';
 import { useTheme } from '../../context/ThemeContext';
@@ -62,6 +63,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     {
       title: 'Shaxsiy Kabinet',
       items: [
+        { id: 'profile', label: 'Profil va Statistika', icon: User },
         { id: 'favorites', label: 'Sevimlilar', icon: Bookmark },
         { id: 'history', label: 'Tinglash tarixi', icon: History },
         { id: 'settings', label: 'Sozlamalar', icon: Settings },

@@ -1,7 +1,12 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * ODILJON QORI QUR'ON - Firebase Client Configuration, Dynamic Lifecycle & Single Admin Verifier
+ * ODILJON QORI QUR'ON - Zero-Manual-Secrets Firebase Client Runtime
+ *
+ * Hydrates public Firebase Web App config automatically from `/api/firebase-config`
+ * (Cloud Run ADC Firebase Management API discovery, `firebase-applet-config.json`, or runtime env)
+ * or build-time `VITE_FIREBASE_*` public identifiers.
+ * Never stores credentials or admin session tokens in localStorage.
  */
 
 import {
@@ -13,15 +18,10 @@ import {
 } from 'firebase/app';
 import {
   getFirestore,
-  doc,
-  getDoc,
-  setDoc,
   type Firestore,
 } from 'firebase/firestore';
 import { getAuth, type Auth, type User } from 'firebase/auth';
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
-
-export const FIXED_ADMIN_UID = 'odiljon-qori-permanent-admin';
 
 export interface FirebaseRuntimeConfig {
   apiKey: string;
@@ -33,7 +33,11 @@ export interface FirebaseRuntimeConfig {
   firestoreDatabaseId?: string;
 }
 
-export type FirebaseConfigSource = 'environment' | 'localStorage' | 'none';
+export type FirebaseConfigSource =
+  | 'adc-discovery'
+  | 'applet-config'
+  | 'environment'
+  | 'none';
 
 export const FIREBASE_ENV_KEYS = {
   apiKey: 'VITE_FIREBASE_API_KEY',
@@ -54,14 +58,26 @@ export interface FirebaseConfigValidation {
   error?: string;
 }
 
-const STORAGE_CONFIG_KEY = 'odiljon_qori_firebase_config';
+export interface FirebaseDiscoveryInfo {
+  attempted: boolean;
+  succeeded: boolean;
+  message: string;
+}
 
-// Server runtime environment cache (populated from /api/firebase-config if needed)
-let serverRuntimeEnvConfig: Partial<FirebaseRuntimeConfig> | null = null;
+// Legacy localStorage keys removed in Phase 01-H — purged safely on startup
+const LEGACY_STORAGE_KEYS = [
+  'odiljon_qori_firebase_config',
+  'odiljon_qori_admin_session_v2',
+];
 
-/**
- * Rejects placeholder or dummy strings so they can never be mistaken for real credentials.
- */
+let serverRuntimeConfig: Partial<FirebaseRuntimeConfig> | null = null;
+let serverRuntimeSource: FirebaseConfigSource = 'none';
+let serverDiscoveryInfo: FirebaseDiscoveryInfo = {
+  attempted: false,
+  succeeded: false,
+  message: 'Server konfiguratsiyasi kutilmoqda...',
+};
+
 export function isPlaceholderValue(val?: string | null): boolean {
   if (!val || typeof val !== 'string') return true;
   const v = val.trim();
@@ -69,6 +85,8 @@ export function isPlaceholderValue(val?: string | null): boolean {
   const lower = v.toLowerCase();
   if (
     lower.includes('your-project-id') ||
+    lower.includes('remixed-project-id') ||
+    lower.includes('remixed-firestore-database-id') ||
     lower.includes('aizasyxxxxxx') ||
     lower.startsWith('my_') ||
     lower.includes('placeholder') ||
@@ -88,29 +106,26 @@ function cleanValue(val?: string | null): string {
   return val.trim();
 }
 
-/**
- * Reads configuration strictly from Vite environment variables (import.meta.env)
- * and runtime server environment (if fetched from /api/firebase-config).
- */
 export function getEnvFirebaseConfig(): Partial<FirebaseRuntimeConfig> {
   const apiKey =
-    cleanValue(import.meta.env.VITE_FIREBASE_API_KEY) ||
-    cleanValue(serverRuntimeEnvConfig?.apiKey);
+    cleanValue(serverRuntimeConfig?.apiKey) ||
+    cleanValue(import.meta.env.VITE_FIREBASE_API_KEY);
   const authDomain =
-    cleanValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN) ||
-    cleanValue(serverRuntimeEnvConfig?.authDomain);
+    cleanValue(serverRuntimeConfig?.authDomain) ||
+    cleanValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN);
   const projectId =
-    cleanValue(import.meta.env.VITE_FIREBASE_PROJECT_ID) ||
-    cleanValue(serverRuntimeEnvConfig?.projectId);
+    cleanValue(serverRuntimeConfig?.projectId) ||
+    cleanValue(import.meta.env.VITE_FIREBASE_PROJECT_ID);
   const storageBucket =
-    cleanValue(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET) ||
-    cleanValue(serverRuntimeEnvConfig?.storageBucket);
+    cleanValue(serverRuntimeConfig?.storageBucket) ||
+    cleanValue(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET);
   const messagingSenderId =
-    cleanValue(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID) ||
-    cleanValue(serverRuntimeEnvConfig?.messagingSenderId);
+    cleanValue(serverRuntimeConfig?.messagingSenderId) ||
+    cleanValue(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID);
   const appId =
-    cleanValue(import.meta.env.VITE_FIREBASE_APP_ID) ||
-    cleanValue(serverRuntimeEnvConfig?.appId);
+    cleanValue(serverRuntimeConfig?.appId) ||
+    cleanValue(import.meta.env.VITE_FIREBASE_APP_ID);
+  const firestoreDatabaseId = cleanValue(serverRuntimeConfig?.firestoreDatabaseId);
 
   const cfg: Partial<FirebaseRuntimeConfig> = {};
   if (apiKey) cfg.apiKey = apiKey;
@@ -119,62 +134,15 @@ export function getEnvFirebaseConfig(): Partial<FirebaseRuntimeConfig> {
   if (storageBucket) cfg.storageBucket = storageBucket;
   if (messagingSenderId) cfg.messagingSenderId = messagingSenderId;
   if (appId) cfg.appId = appId;
+  if (firestoreDatabaseId) cfg.firestoreDatabaseId = firestoreDatabaseId;
 
   return cfg;
 }
 
-interface StoredLocalConfig extends Partial<FirebaseRuntimeConfig> {
-  explicitAdminOverride?: boolean;
-  savedAt?: number;
-}
-
-/**
- * Reads configuration saved in localStorage by the administrator.
- */
-export function getLocalStorageFirebaseConfig(): StoredLocalConfig | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_CONFIG_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (typeof parsed === 'object' && parsed !== null) {
-        const cleaned: StoredLocalConfig = {
-          apiKey: cleanValue(parsed.apiKey) || undefined,
-          authDomain: cleanValue(parsed.authDomain) || undefined,
-          projectId: cleanValue(parsed.projectId) || undefined,
-          storageBucket: cleanValue(parsed.storageBucket) || undefined,
-          messagingSenderId: cleanValue(parsed.messagingSenderId) || undefined,
-          appId: cleanValue(parsed.appId) || undefined,
-          explicitAdminOverride: Boolean(parsed.explicitAdminOverride),
-          savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : undefined,
-        };
-        const hasAnyValue = Boolean(
-          cleaned.apiKey ||
-            cleaned.authDomain ||
-            cleaned.projectId ||
-            cleaned.storageBucket ||
-            cleaned.messagingSenderId ||
-            cleaned.appId
-        );
-        if (hasAnyValue || cleaned.explicitAdminOverride) {
-          return cleaned;
-        }
-      }
-    }
-  } catch (e) {
-    console.warn('Could not read firebase config from localStorage:', e);
-  }
-  return null;
-}
-
-/**
- * Checks which of the 6 required keys are missing.
- */
 export function checkMissingKeys(
   cfg: Partial<FirebaseRuntimeConfig> | null | undefined
 ): string[] {
-  if (!cfg) {
-    return Object.values(FIREBASE_ENV_KEYS);
-  }
+  if (!cfg) return Object.values(FIREBASE_ENV_KEYS);
   const missing: string[] = [];
   if (!cleanValue(cfg.apiKey)) missing.push(FIREBASE_ENV_KEYS.apiKey);
   if (!cleanValue(cfg.authDomain)) missing.push(FIREBASE_ENV_KEYS.authDomain);
@@ -185,9 +153,6 @@ export function checkMissingKeys(
   return missing;
 }
 
-/**
- * Checks if any provided keys have an invalid credential format.
- */
 export function checkInvalidFormatKeys(
   cfg: Partial<FirebaseRuntimeConfig> | null | undefined
 ): { invalidKeys: string[]; reason?: string } {
@@ -197,32 +162,27 @@ export function checkInvalidFormatKeys(
 
   if (cfg.apiKey && (!cfg.apiKey.startsWith('AIza') || cfg.apiKey.length < 25)) {
     invalidKeys.push(FIREBASE_ENV_KEYS.apiKey);
-    reasons.push("VITE_FIREBASE_API_KEY noto'g'ri formatda ('AIza...' bilan boshlanishi shart)");
+    reasons.push("VITE_FIREBASE_API_KEY noto'g'ri formatda");
   }
-
   if (cfg.projectId && !/^[a-z0-9-]+$/i.test(cfg.projectId)) {
     invalidKeys.push(FIREBASE_ENV_KEYS.projectId);
-    reasons.push("VITE_FIREBASE_PROJECT_ID faqat harf, raqam va chiziqchadan iborat bo'lishi kerak");
+    reasons.push("VITE_FIREBASE_PROJECT_ID noto'g'ri formatda");
   }
-
   if (cfg.authDomain && !cfg.authDomain.includes('.')) {
     invalidKeys.push(FIREBASE_ENV_KEYS.authDomain);
-    reasons.push("VITE_FIREBASE_AUTH_DOMAIN domen formatida bo'lishi kerak (masalan: project.firebaseapp.com)");
+    reasons.push("VITE_FIREBASE_AUTH_DOMAIN noto'g'ri formatda");
   }
-
   if (cfg.storageBucket && !cfg.storageBucket.includes('.')) {
     invalidKeys.push(FIREBASE_ENV_KEYS.storageBucket);
-    reasons.push("VITE_FIREBASE_STORAGE_BUCKET bucket formatida bo'lishi kerak (masalan: project.appspot.com)");
+    reasons.push("VITE_FIREBASE_STORAGE_BUCKET noto'g'ri formatda");
   }
-
   if (cfg.messagingSenderId && !/^\d+$/.test(cfg.messagingSenderId)) {
     invalidKeys.push(FIREBASE_ENV_KEYS.messagingSenderId);
     reasons.push("VITE_FIREBASE_MESSAGING_SENDER_ID faqat raqamlardan iborat bo'lishi kerak");
   }
-
   if (cfg.appId && !cfg.appId.includes(':')) {
     invalidKeys.push(FIREBASE_ENV_KEYS.appId);
-    reasons.push("VITE_FIREBASE_APP_ID haqiqiy Firebase App ID formatida bo'lishi kerak (masalan: 1:...:web:...)");
+    reasons.push("VITE_FIREBASE_APP_ID haqiqiy Firebase App ID formatida bo'lishi kerak");
   }
 
   return {
@@ -231,186 +191,63 @@ export function checkInvalidFormatKeys(
   };
 }
 
-/**
- * Validates and resolves the active Firebase configuration with clear priority:
- * 1. If the Admin explicitly saved a configuration in the Admin Panel (`explicitAdminOverride: true`),
- *    validate that exact saved configuration so Admin changes take effect immediately without stale values.
- * 2. Otherwise, if Environment Variables (Vite / AI Studio Secrets) are present, validate and use them
- *    (preventing stale legacy localStorage from overriding environment config).
- * 3. Fallback to localStorage if present.
- */
 export function getFirebaseConfigValidation(): FirebaseConfigValidation {
-  const envConfig = getEnvFirebaseConfig();
-  const envMissing = checkMissingKeys(envConfig);
-  const hasAnyEnv = Object.keys(envConfig).length > 0;
+  const cfg = getEnvFirebaseConfig();
+  const missingKeys = checkMissingKeys(cfg);
+  const hasAny = Object.keys(cfg).length > 0;
+  const resolvedSource: FirebaseConfigSource =
+    serverRuntimeSource !== 'none'
+      ? serverRuntimeSource
+      : hasAny
+      ? 'environment'
+      : 'none';
 
-  const localConfig = getLocalStorageFirebaseConfig();
-
-  // Case 1: Admin explicitly saved configuration in Admin Panel
-  if (localConfig && localConfig.explicitAdminOverride) {
-    const localMissing = checkMissingKeys(localConfig);
-    if (localMissing.length > 0) {
-      return {
-        isComplete: false,
-        isValidFormat: false,
-        source: 'localStorage',
-        config: null,
-        missingKeys: localMissing,
-        invalidKeys: [],
-        error: `Admin panelda kiritilgan Firebase konfiguratsiyasi to'liq emas. Yetishmayotgan maydonlar: ${localMissing.join(', ')}`,
-      };
-    }
-
-    const formatCheck = checkInvalidFormatKeys(localConfig);
-    if (formatCheck.invalidKeys.length > 0) {
-      return {
-        isComplete: true,
-        isValidFormat: false,
-        source: 'localStorage',
-        config: null,
-        missingKeys: [],
-        invalidKeys: formatCheck.invalidKeys,
-        error: `Yaroqsiz Firebase kalitlari: ${formatCheck.reason}`,
-      };
-    }
-
-    return {
-      isComplete: true,
-      isValidFormat: true,
-      source: 'localStorage',
-      config: {
-        apiKey: localConfig.apiKey!,
-        authDomain: localConfig.authDomain!,
-        projectId: localConfig.projectId!,
-        storageBucket: localConfig.storageBucket!,
-        messagingSenderId: localConfig.messagingSenderId!,
-        appId: localConfig.appId!,
-      },
-      missingKeys: [],
-      invalidKeys: [],
-    };
-  }
-
-  // Case 2: Environment configuration is complete
-  if (hasAnyEnv && envMissing.length === 0) {
-    const formatCheck = checkInvalidFormatKeys(envConfig);
-    if (formatCheck.invalidKeys.length > 0) {
-      return {
-        isComplete: true,
-        isValidFormat: false,
-        source: 'environment',
-        config: null,
-        missingKeys: [],
-        invalidKeys: formatCheck.invalidKeys,
-        error: `Environment orqali berilgan Firebase kalitlari yaroqsiz: ${formatCheck.reason}`,
-      };
-    }
-
-    return {
-      isComplete: true,
-      isValidFormat: true,
-      source: 'environment',
-      config: envConfig as FirebaseRuntimeConfig,
-      missingKeys: [],
-      invalidKeys: [],
-    };
-  }
-
-  // Case 3: LocalStorage has a complete non-override config
-  if (localConfig) {
-    const localMissing = checkMissingKeys(localConfig);
-    if (localMissing.length === 0) {
-      const formatCheck = checkInvalidFormatKeys(localConfig);
-      if (formatCheck.invalidKeys.length > 0) {
-        return {
-          isComplete: true,
-          isValidFormat: false,
-          source: 'localStorage',
-          config: null,
-          missingKeys: [],
-          invalidKeys: formatCheck.invalidKeys,
-          error: `Yaroqsiz Firebase kalitlari: ${formatCheck.reason}`,
-        };
-      }
-
-      return {
-        isComplete: true,
-        isValidFormat: true,
-        source: 'localStorage',
-        config: {
-          apiKey: localConfig.apiKey!,
-          authDomain: localConfig.authDomain!,
-          projectId: localConfig.projectId!,
-          storageBucket: localConfig.storageBucket!,
-          messagingSenderId: localConfig.messagingSenderId!,
-          appId: localConfig.appId!,
-        },
-        missingKeys: [],
-        invalidKeys: [],
-      };
-    }
-  }
-
-  // Case 4: Partial environment configuration -> report exact missing env keys
-  if (hasAnyEnv) {
+  if (missingKeys.length > 0) {
     return {
       isComplete: false,
       isValidFormat: false,
-      source: 'environment',
+      source: resolvedSource,
       config: null,
-      missingKeys: envMissing,
+      missingKeys,
       invalidKeys: [],
-      error: `Firebase konfiguratsiyasi to'liq emas. Environment orqali quyidagi parametr(lar) yetishmayapti: ${envMissing.join(', ')}`,
+      error: serverDiscoveryInfo.attempted && !serverDiscoveryInfo.succeeded
+        ? serverDiscoveryInfo.message
+        : `Firebase Web App konfiguratsiyasi hali aniqlanmagan. Yetishmayotgan maydonlar: ${missingKeys.join(', ')}`,
     };
   }
 
-  // Case 5: Partial localStorage configuration -> report exact missing keys
-  if (localConfig) {
-    const localMissing = checkMissingKeys(localConfig);
+  const formatCheck = checkInvalidFormatKeys(cfg);
+  if (formatCheck.invalidKeys.length > 0) {
     return {
-      isComplete: false,
+      isComplete: true,
       isValidFormat: false,
-      source: 'localStorage',
+      source: resolvedSource,
       config: null,
-      missingKeys: localMissing,
-      invalidKeys: [],
-      error: `Brauzer xotirasi (localStorage) konfiguratsiyasi to'liq emas. Yetishmayotgan parametr(lar): ${localMissing.join(', ')}`,
+      missingKeys: [],
+      invalidKeys: formatCheck.invalidKeys,
+      error: `Firebase Web App parametrlari yaroqsiz: ${formatCheck.reason}`,
     };
   }
 
-  // Case 6: No configuration present anywhere
   return {
-    isComplete: false,
-    isValidFormat: false,
-    source: 'none',
-    config: null,
-    missingKeys: Object.values(FIREBASE_ENV_KEYS),
+    isComplete: true,
+    isValidFormat: true,
+    source: resolvedSource,
+    config: cfg as FirebaseRuntimeConfig,
+    missingKeys: [],
     invalidKeys: [],
-    error:
-      "Firebase konfiguratsiyasi kiritilmagan. Yetishmayotgan maydonlar: VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, VITE_FIREBASE_PROJECT_ID, VITE_FIREBASE_STORAGE_BUCKET, VITE_FIREBASE_MESSAGING_SENDER_ID, VITE_FIREBASE_APP_ID",
   };
 }
 
-/**
- * Returns current config values to populate Admin UI inputs.
- */
-export function getStoredFirebaseConfig(): Partial<FirebaseRuntimeConfig> | null {
-  const local = getLocalStorageFirebaseConfig();
-  if (local && local.explicitAdminOverride) {
-    return local;
-  }
-  const validation = getFirebaseConfigValidation();
-  if (validation.config) return validation.config;
-  const env = getEnvFirebaseConfig();
-  if (Object.keys(env).length > 0) return env;
-  return local;
+export function getFirebaseDiscoveryInfo(): FirebaseDiscoveryInfo {
+  return serverDiscoveryInfo;
 }
 
 // ============================================================================
 // FIREBASE DYNAMIC LIFECYCLE & LIVE BINDINGS
 // ============================================================================
 
-export let isFirebaseActive: boolean = false;
+export let isFirebaseActive = false;
 export let firebaseConfigSource: FirebaseConfigSource = 'none';
 export let app: FirebaseApp | null = null;
 export let db: Firestore | null = null;
@@ -433,16 +270,12 @@ function notifyLifecycleListeners(): void {
   lifecycleListeners.forEach((fn) => {
     try {
       fn();
-    } catch (e) {
-      console.warn('Firebase lifecycle listener error:', e);
+    } catch {
+      // ignore listener errors
     }
   });
 }
 
-/**
- * Synchronous initialization (used on initial module load).
- * Initializes App, Firestore, Auth, and Storage on the exact same FirebaseApp instance.
- */
 export function initFirebase(): {
   isConfigured: boolean;
   source: FirebaseConfigSource;
@@ -491,7 +324,11 @@ export function initFirebase(): {
           })
         : getApp();
 
-    const firestoreInstance = getFirestore(firebaseApp);
+    const firestoreInstance =
+      config.firestoreDatabaseId && config.firestoreDatabaseId !== '(default)'
+        ? getFirestore(firebaseApp, config.firestoreDatabaseId)
+        : getFirestore(firebaseApp);
+
     const authInstance = getAuth(firebaseApp);
     const bucketUrl = config.storageBucket.startsWith('gs://')
       ? config.storageBucket
@@ -517,7 +354,6 @@ export function initFirebase(): {
       missingKeys: [],
     };
   } catch (err: any) {
-    console.error('Firebase initialization error:', err);
     const errMsg = `Firebase ishga tushirishda xatolik: ${err?.message || String(err)}`;
     isFirebaseActive = false;
     firebaseConfigSource = validation.source;
@@ -541,11 +377,6 @@ export function initFirebase(): {
   }
 }
 
-/**
- * Dynamically tears down any existing FirebaseApp instance and re-initializes
- * Firebase App, Firestore, Auth, and Storage from the latest configuration.
- * Ensures zero stale configuration after Admin saves or resets settings.
- */
 export async function reinitializeFirebase(): Promise<{
   isConfigured: boolean;
   source: FirebaseConfigSource;
@@ -561,8 +392,8 @@ export async function reinitializeFirebase(): Promise<{
     if (existingApps.length > 0) {
       await Promise.all(existingApps.map((a) => deleteApp(a).catch(() => {})));
     }
-  } catch (e) {
-    console.warn('Error tearing down previous Firebase app instance:', e);
+  } catch {
+    // ignore teardown notice
   }
 
   app = null;
@@ -577,64 +408,45 @@ export async function reinitializeFirebase(): Promise<{
 }
 
 /**
- * Saves configuration from Admin Panel and immediately reinitializes Firebase.
- */
-export async function saveStoredFirebaseConfig(
-  config: Partial<FirebaseRuntimeConfig>
-): Promise<{
-  isConfigured: boolean;
-  error?: string;
-  missingKeys: string[];
-}> {
-  const payload: StoredLocalConfig = {
-    apiKey: cleanValue(config.apiKey),
-    authDomain: cleanValue(config.authDomain),
-    projectId: cleanValue(config.projectId),
-    storageBucket: cleanValue(config.storageBucket),
-    messagingSenderId: cleanValue(config.messagingSenderId),
-    appId: cleanValue(config.appId),
-    explicitAdminOverride: true,
-    savedAt: Date.now(),
-  };
-
-  localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(payload));
-  const res = await reinitializeFirebase();
-  return {
-    isConfigured: res.isConfigured,
-    error: res.error,
-    missingKeys: res.missingKeys,
-  };
-}
-
-/**
- * Clears localStorage override and immediately reinitializes Firebase from environment.
- */
-export async function clearStoredFirebaseConfig(): Promise<void> {
-  localStorage.removeItem(STORAGE_CONFIG_KEY);
-  await reinitializeFirebase();
-}
-
-/**
- * Hydrates runtime environment variables from the backend (/api/firebase-config)
- * if build-time import.meta.env was not populated (e.g., Cloud Run runtime secrets).
+ * Hydrates public Firebase Web App config from `/api/firebase-config`
+ * (backed by Cloud Run ADC Firebase Management API discovery, `firebase-applet-config.json`, or runtime env).
  */
 export async function syncServerFirebaseConfig(): Promise<void> {
   try {
-    const resp = await fetch('/api/firebase-config');
+    const resp = await fetch('/api/firebase-config', {
+      method: 'GET',
+      credentials: 'include',
+    });
     if (!resp.ok) return;
+
     const data = await resp.json();
-    if (data && data.config) {
+    if (data?.discoveryStatus) {
+      serverDiscoveryInfo = data.discoveryStatus;
+    }
+
+    if (data?.source) {
+      serverRuntimeSource = data.source as FirebaseConfigSource;
+    }
+
+    if (data?.config) {
       const hasServerValues = Object.values(data.config).some((v) => Boolean(v));
-      if (hasServerValues) {
-        serverRuntimeEnvConfig = data.config;
-        const local = getLocalStorageFirebaseConfig();
-        if (!local?.explicitAdminOverride) {
-          await reinitializeFirebase();
-        }
-      }
+      serverRuntimeConfig = hasServerValues ? data.config : null;
+    }
+
+    await reinitializeFirebase();
+  } catch {
+    // Ignore transient network error during static boot
+  }
+}
+
+// Purge any legacy localStorage admin tokens or manual Firebase configs
+if (typeof window !== 'undefined') {
+  try {
+    for (const key of LEGACY_STORAGE_KEYS) {
+      localStorage.removeItem(key);
     }
   } catch {
-    // Ignore network error during static preview
+    // ignore storage restriction
   }
 }
 
@@ -645,98 +457,42 @@ if (typeof window !== 'undefined') {
 }
 
 // ============================================================================
-// SINGLE PERMANENT ADMIN AUTHORIZATION CHECK
+// SERVER-VERIFIED PERMANENT OWNER CHECK (HTTPONLY COOKIE — ZERO LOCALSTORAGE)
 // ============================================================================
 
-const SESSION_STORAGE_KEY = 'odiljon_qori_admin_session_v2';
-
-export function getStoredAdminSessionToken(): string | null {
-  try {
-    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed.sessionToken || !parsed.expiresAt) return null;
-    if (Date.now() > Number(parsed.expiresAt)) {
-      localStorage.removeItem(SESSION_STORAGE_KEY);
-      return null;
-    }
-    return parsed.sessionToken;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * Verifies whether the current session belongs to the single permanent administrator:
- * 1. Verifies the cryptographic session token directly with the backend (/api/admin/session).
- * 2. If a Firebase Auth user is passed or active, verifies uid === FIXED_ADMIN_UID ('odiljon-qori-permanent-admin').
- * 3. If Firestore is connected and Firebase Auth is signed in, ensures /admins/odiljon-qori-permanent-admin is active.
- * Never grants admin privileges based on email lists or unverified client flags.
+ * Verifies whether the current browser session holds a valid server-side HttpOnly
+ * admin session cookie AND (if Firebase Client Auth is signed in) matches the
+ * verified permanent owner UID.
  */
 export async function checkIsUserAdmin(user?: User | null): Promise<boolean> {
-  // 1. If a Firebase User exists and its UID is NOT the single permanent admin UID, reject immediately
-  const activeFbUser = user ?? auth?.currentUser ?? null;
-  if (activeFbUser && activeFbUser.uid !== FIXED_ADMIN_UID) {
-    return false;
-  }
-
-  // 2. Verify session with backend server
-  const token = getStoredAdminSessionToken();
-  if (!token) {
-    return false;
-  }
-
   try {
     const resp = await fetch('/api/admin/session', {
       method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
+      credentials: 'include',
     });
 
     if (!resp.ok) {
-      if (resp.status === 401) {
-        localStorage.removeItem(SESSION_STORAGE_KEY);
-      }
       return false;
     }
 
-    const data = await resp.json();
+    const data = await resp.json().catch(() => null);
     if (
       !data ||
       data.authenticated !== true ||
-      data.admin?.uid !== FIXED_ADMIN_UID ||
-      data.admin?.role !== 'admin'
+      data.admin?.role !== 'admin' ||
+      !data.admin?.uid
     ) {
       return false;
     }
 
-    // 3. If Firestore & Firebase Auth are active, verify/sync /admins/odiljon-qori-permanent-admin
-    if (db && activeFbUser && activeFbUser.uid === FIXED_ADMIN_UID) {
-      try {
-        const adminDocRef = doc(db, 'admins', FIXED_ADMIN_UID);
-        const adminSnap = await getDoc(adminDocRef);
-        if (!adminSnap.exists()) {
-          await setDoc(adminDocRef, {
-            uid: FIXED_ADMIN_UID,
-            username: data.admin.username,
-            role: 'admin',
-            isActive: true,
-            permanent: true,
-            updatedAt: new Date().toISOString(),
-          });
-          return true;
-        }
-        const docData = adminSnap.data();
-        return docData?.isActive === true && docData?.role === 'admin';
-      } catch (e) {
-        console.warn('Firestore admin document check notice:', e);
-      }
+    const activeFbUser = user ?? auth?.currentUser ?? null;
+    if (activeFbUser && activeFbUser.uid !== data.admin.uid) {
+      return false;
     }
 
     return true;
-  } catch (err) {
-    console.error('Server admin session check failed:', err);
+  } catch {
     return false;
   }
 }

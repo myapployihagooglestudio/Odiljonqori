@@ -1,7 +1,7 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
-    
+
     // Default deny
     match /{allPaths=**} {
       allow read, write: if false;
@@ -11,26 +11,30 @@ service firebase.storage {
       return request.auth != null;
     }
 
-    // Storage Admin check: strictly requires single permanent admin UID 'odiljon-qori-permanent-admin'
-    // and either custom token claim isPermanentAdmin == true or active /admins/odiljon-qori-permanent-admin document.
+    // Verified single permanent owner check via Firebase Admin SDK custom claims
+    // or active server-managed /admins/{uid} document.
     function isAdmin() {
-      return isSignedIn()
-        && request.auth.uid == 'odiljon-qori-permanent-admin'
-        && (
-          request.auth.token.get('isPermanentAdmin', false) == true ||
-          (
-            firestore.exists(/databases/(default)/documents/admins/odiljon-qori-permanent-admin) &&
-            firestore.get(/databases/(default)/documents/admins/odiljon-qori-permanent-admin).data.isActive == true
-          )
-        );
+      return isSignedIn() && (
+        (
+          request.auth.token.get('role', '') == 'admin' &&
+          request.auth.token.get('isPermanentAdmin', false) == true
+        ) || (
+          firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid)) &&
+          firestore.get(/databases/(default)/documents/admins/$(request.auth.uid)).data.isActive == true &&
+          firestore.get(/databases/(default)/documents/admins/$(request.auth.uid)).data.role == 'admin' &&
+          firestore.get(/databases/(default)/documents/admins/$(request.auth.uid)).data.isPermanentOwner == true
+        )
+      );
     }
 
-    // Odiljon Qori recitations: public can stream and listen; only the single permanent admin can upload or replace
+    // Odiljon Qori recitations: public streaming playback; only verified permanent owner can upload, replace, or delete
     match /recitations/odiljon-qori/{surahFile} {
       allow read: if true;
-      allow write: if isAdmin() 
-        && request.resource.size < 250 * 1024 * 1024 // max 250MB
+      allow create, update: if isAdmin()
+        && request.resource != null
+        && request.resource.size < 250 * 1024 * 1024
         && request.resource.contentType.matches('audio/.*');
+      allow delete: if isAdmin();
     }
   }
 }

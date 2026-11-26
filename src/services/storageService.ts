@@ -16,7 +16,8 @@ import {
   writeBatch,
   query,
   orderBy,
-  limit
+  limit,
+  where
 } from 'firebase/firestore';
 import { 
   ref, 
@@ -32,8 +33,7 @@ import {
   isFirebaseActive,
   checkIsUserAdmin, 
   firebaseConfigError,
-  getFirebaseConfigValidation,
-  FIXED_ADMIN_UID
+  getFirebaseConfigValidation
 } from './firebase';
 import { INITIAL_SURAHS_CATALOG } from '../data/surahsCatalog';
 import { getAyahsForSurah } from '../data/ayahsSample';
@@ -43,18 +43,23 @@ import {
   Bookmark, 
   ListeningHistoryItem, 
   AdminLog, 
-  VersionSnapshot 
+  VersionSnapshot,
+  HifzSurahRecord,
+  HifzPlanConfig,
+  NotificationPreferences
 } from '../types/quran';
+import { fetchVerifiedSurahAyahs } from './cmsService';
 
 export interface AdminActor {
   uid: string;
   username?: string;
+  displayName?: string;
   email?: string | null;
 }
 
 function getActorName(actor?: AdminActor | null): string {
-  if (!actor) return FIXED_ADMIN_UID;
-  return actor.username || actor.email || actor.uid;
+  if (!actor) return 'unknown-admin';
+  return actor.email || actor.displayName || actor.username || actor.uid;
 }
 
 const STORAGE_KEYS = {
@@ -76,17 +81,22 @@ const STORAGE_KEYS = {
  * If Firestore contains partial data (e.g. some surahs updated), it merges with INITIAL_SURAHS_CATALOG
  * to strictly guarantee all 114 Surahs remain in complete canonical order.
  */
-export async function getAllSurahs(): Promise<Surah[]> {
+export async function getAllSurahs(options?: { includeUnpublished?: boolean }): Promise<Surah[]> {
   // Start with fresh copy of canonical catalog (all 114 Surahs)
   const masterCatalogMap = new Map<number, Surah>();
   INITIAL_SURAHS_CATALOG.forEach((s) => {
     masterCatalogMap.set(s.number, { ...s });
   });
 
-  // 1. Try reading from Firestore if connected
+  // 1. Try reading from Firestore if connected.
+  // Public callers MUST filter by `isPublished == true` to comply strictly with firestore.rules.
+  // Verified admin callers pass `{ includeUnpublished: true }` to inspect drafts too.
   if (db) {
     try {
-      const snap = await getDocs(collection(db, 'surahs'));
+      const surahsQuery = options?.includeUnpublished
+        ? collection(db, 'surahs')
+        : query(collection(db, 'surahs'), where('isPublished', '==', true));
+      const snap = await getDocs(surahsQuery);
       if (!snap.empty) {
         snap.forEach((d) => {
           const remoteSurah = d.data() as Surah;
@@ -227,13 +237,22 @@ export async function updateSurah(
 // ==========================================
 
 /**
- * Fetches all Ayahs for a Surah.
- * Reads from Firestore subcollection /surahs/{surahNumber}/ayahs.
+ * Fetches authentic verified Ayahs for any Surah (1..114).
+ * Priority:
+ *  1. Firestore Admin-curated subcollection /surahs/{surahNumber}/ayahs (if non-placeholder)
+ *  2. Local verified cache (if non-placeholder)
+ *  3. Live verified server endpoint /api/quran/surah/{surahNumber} (Uthmani + Uzbek uz.sodik)
+ *  4. Bundled verified fallback (Surahs 1, 103, 108, 112, 113, 114) or canonical template
  */
 export async function getAyahsForSurahNumber(surahNumber: number): Promise<Ayah[]> {
   const cacheKey = `${STORAGE_KEYS.AYAHS_CACHE_PREFIX}${surahNumber}`;
+  const isAuthenticList = (list: Ayah[]) =>
+    Array.isArray(list) &&
+    list.length > 0 &&
+    typeof list[0]?.textArabic === 'string' &&
+    !list[0].textArabic.startsWith('[');
 
-  // 1. Try reading from Firestore subcollection
+  // 1. Try reading from Firestore subcollection (Admin-edited text & verified timestamps)
   if (db) {
     try {
       const colRef = collection(db, 'surahs', String(surahNumber), 'ayahs');
@@ -242,34 +261,50 @@ export async function getAyahsForSurahNumber(surahNumber: number): Promise<Ayah[
         const list: Ayah[] = [];
         snap.forEach((d) => list.push(d.data() as Ayah));
         list.sort((a, b) => a.ayahNumber - b.ayahNumber);
-        localStorage.setItem(cacheKey, JSON.stringify(list));
-        return list;
+        if (isAuthenticList(list)) {
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(list));
+          } catch {}
+          return list;
+        }
       }
     } catch (err) {
       console.warn(`Firestore getAyahsForSurahNumber(${surahNumber}) notice:`, err);
     }
   }
 
-  // 2. Check local cache
+  // 2. Check verified local cache
   const cached = localStorage.getItem(cacheKey);
   if (cached) {
     try {
-      return JSON.parse(cached);
+      const parsed = JSON.parse(cached) as Ayah[];
+      if (isAuthenticList(parsed)) {
+        return parsed;
+      }
     } catch (e) {
       console.warn('Error reading cached ayahs:', e);
     }
   }
 
-  // 3. Fallback to authentic canonical template
+  // 3. Fetch authentic Uthmani + Uzbek translation from server verified proxy (/api/quran/surah/:n)
+  const verifiedResp = await fetchVerifiedSurahAyahs(surahNumber);
+  if (verifiedResp.ok && Array.isArray(verifiedResp.ayahs) && verifiedResp.ayahs.length > 0) {
+    try {
+      localStorage.setItem(cacheKey, JSON.stringify(verifiedResp.ayahs));
+    } catch {
+      // ignore quota
+    }
+    return verifiedResp.ayahs;
+  }
+
+  // 4. Offline fallback to bundled verified data (or canonical placeholder structure if offline)
   const surah = await getSurahByNumber(surahNumber);
-  const ayahs = getAyahsForSurah(
+  return getAyahsForSurah(
     surahNumber,
     surah?.ayahCount || 7,
     surah?.startPage || 1,
     surah?.juzNumbers[0] || 1
   );
-
-  return ayahs;
 }
 
 /**
@@ -375,13 +410,63 @@ export async function uploadSurahAudio(
     };
   }
 
-  // File validations
-  if (!file.type.startsWith('audio/') && !file.name.match(/\.(mp3|m4a|aac|wav|ogg)$/i)) {
-    return { success: false, error: "Faqat audio formatdagi fayllarni (.mp3, .m4a, .wav) yuklash mumkin." };
+  // Strict audio format, MIME, size, and decodability integrity validation
+  const allowedMime =
+    file.type === '' ||
+    ['audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/x-m4a', 'audio/aac', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/flac'].includes(
+      file.type.toLowerCase()
+    ) ||
+    file.type.startsWith('audio/');
+  if (!allowedMime || !file.name.match(/\.(mp3|m4a|aac|wav|ogg|flac)$/i)) {
+    return {
+      success: false,
+      error: "Faqat tekshirilgan audio formatdagi fayllarni (.mp3, .m4a, .aac, .wav, .ogg) yuklash mumkin.",
+    };
+  }
+
+  if (file.size < 1024) {
+    return {
+      success: false,
+      error: "Audio fayl bo'sh yoki shikastlangan (hajmi 1 KB dan kichik).",
+    };
   }
 
   if (file.size > 250 * 1024 * 1024) {
     return { success: false, error: "Audio fayl hajmi 250MB dan oshmasligi kerak." };
+  }
+
+  // Verify browser can decode audio metadata (prevents uploading renamed non-audio files)
+  const integrityProbe = await new Promise<{ ok: boolean; durationSeconds: number | null }>((res) => {
+    const objectUrl = URL.createObjectURL(file);
+    const probeAudio = new Audio();
+    probeAudio.preload = 'metadata';
+    const cleanup = () => {
+      URL.revokeObjectURL(objectUrl);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      res({ ok: true, durationSeconds: null }); // Don't block huge files on slow metadata probe
+    }, 6000);
+    probeAudio.onloadedmetadata = () => {
+      clearTimeout(timer);
+      const dur = Number.isFinite(probeAudio.duration) && probeAudio.duration > 0 ? Math.round(probeAudio.duration) : null;
+      cleanup();
+      res({ ok: dur !== null && dur > 0, durationSeconds: dur });
+    };
+    probeAudio.onerror = () => {
+      clearTimeout(timer);
+      cleanup();
+      res({ ok: false, durationSeconds: null });
+    };
+    probeAudio.src = objectUrl;
+  });
+
+  if (!integrityProbe.ok) {
+    return {
+      success: false,
+      error:
+        "Tanlangan fayl haqiqiy o'qiladigan audio sifatida tasdiqlanmadi (fayl shikastlangan yoki audio formatda emas).",
+    };
   }
 
   return new Promise((resolve) => {
@@ -988,4 +1073,216 @@ export async function testFirestoreConnection(): Promise<{
     };
   }
 }
+
+export function testStorageConnection(): {
+  connected: boolean;
+  bucket?: string;
+  message: string;
+} {
+  if (!isFirebaseActive || !app || !storage) {
+    return {
+      connected: false,
+      message:
+        firebaseConfigError ||
+        'Firebase Storage SDK ishga tushmagan (Web App konfiguratsiyasi kutilmoqda).',
+    };
+  }
+
+  const bucket = app.options.storageBucket;
+  if (!bucket) {
+    return {
+      connected: false,
+      message: 'Storage bucket manzili aniqlanmadi.',
+    };
+  }
+
+  try {
+    const rootRef = ref(storage, 'recitations/odiljon-qori');
+    return {
+      connected: Boolean(rootRef.bucket),
+      bucket: rootRef.bucket,
+      message: `Firebase Storage tayyor (bucket: ${rootRef.bucket}).`,
+    };
+  } catch (err) {
+    return {
+      connected: false,
+      message: `Firebase Storage tekshirish xatoligi: ${(err as Error).message}`,
+    };
+  }
+}
+
+// ==========================================
+// 9. USER-SCOPED HIFZ, MUROJA'A & NOTIFICATION PREFERENCES
+// ==========================================
+
+const HIFZ_RECORDS_KEY = 'odiljon_hifz_records_v2';
+const HIFZ_PLAN_KEY = 'odiljon_hifz_plan_v2';
+const NOTIF_PREFS_KEY = 'odiljon_notification_prefs_v1';
+
+export const SPACED_REPETITION_DAYS = [1, 3, 7, 14, 30, 60];
+
+export function getHifzRecords(): Record<number, HifzSurahRecord> {
+  try {
+    const raw = localStorage.getItem(HIFZ_RECORDS_KEY);
+    if (raw) return JSON.parse(raw);
+
+    // Migrate legacy v1 surah status map seamlessly
+    const legacy = localStorage.getItem('odiljon_hifz_status_map');
+    if (legacy) {
+      const parsed = JSON.parse(legacy) as Record<string, string>;
+      const migrated: Record<number, HifzSurahRecord> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        const num = Number(k);
+        const surah = INITIAL_SURAHS_CATALOG.find((s) => s.number === num);
+        if (!surah) continue;
+        const status = v === 'memorized' ? 'memorized' : v === 'review' ? 'review' : 'none';
+        if (status !== 'none') {
+          migrated[num] = {
+            surahNumber: num,
+            status,
+            memorizedAyahs: status === 'memorized' ? surah.ayahCount : Math.max(1, Math.floor(surah.ayahCount / 2)),
+            reviewStage: status === 'memorized' ? 2 : 0,
+            lastReviewedAt: Date.now(),
+            nextReviewAt: Date.now() + (status === 'memorized' ? 7 : 1) * 24 * 60 * 60 * 1000,
+          };
+        }
+      }
+      localStorage.setItem(HIFZ_RECORDS_KEY, JSON.stringify(migrated));
+      return migrated;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+export function saveHifzRecord(record: HifzSurahRecord): Record<number, HifzSurahRecord> {
+  const all = getHifzRecords();
+  if (record.status === 'none' && record.memorizedAyahs === 0) {
+    delete all[record.surahNumber];
+  } else {
+    all[record.surahNumber] = record;
+  }
+
+  try {
+    localStorage.setItem(HIFZ_RECORDS_KEY, JSON.stringify(all));
+    const memorizedIds = Object.values(all)
+      .filter((r) => r.status === 'memorized')
+      .map((r) => r.surahNumber);
+    localStorage.setItem('odiljon_hifz_surahs', JSON.stringify(memorizedIds));
+  } catch {
+    // ignore
+  }
+
+  // Sync to Firestore if signed in
+  const currentUser = auth?.currentUser;
+  if (db && currentUser) {
+    setDoc(
+      doc(db, 'users', currentUser.uid, 'hifz', `surah_${record.surahNumber}`),
+      { ...record, updatedAt: Date.now() },
+      { merge: true }
+    ).catch(() => {});
+  }
+
+  return all;
+}
+
+export async function syncUserHifzFromCloud(userId: string): Promise<Record<number, HifzSurahRecord>> {
+  const local = getHifzRecords();
+  if (!db || !userId) return local;
+  try {
+    const snap = await getDocs(collection(db, 'users', userId, 'hifz'));
+    if (!snap.empty) {
+      const merged = { ...local };
+      snap.forEach((d) => {
+        if (d.id.startsWith('surah_')) {
+          const item = d.data() as HifzSurahRecord;
+          if (item && item.surahNumber) {
+            merged[item.surahNumber] = item;
+          }
+        }
+      });
+      localStorage.setItem(HIFZ_RECORDS_KEY, JSON.stringify(merged));
+      return merged;
+    }
+  } catch {
+    // offline
+  }
+  return local;
+}
+
+export function getHifzPlan(): HifzPlanConfig {
+  const today = new Date().toISOString().slice(0, 10);
+  try {
+    const raw = localStorage.getItem(HIFZ_PLAN_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as HifzPlanConfig;
+      return {
+        dailyAyahGoal: parsed.dailyAyahGoal || 5,
+        targetSurahNumbers: Array.isArray(parsed.targetSurahNumbers)
+          ? parsed.targetSurahNumbers
+          : [1, 112, 113, 114, 108, 103, 67],
+        reminderTime: parsed.reminderTime || '06:30',
+        remindersEnabled: Boolean(parsed.remindersEnabled),
+        todayMemorizedAyahs: parsed.todayDateKey === today ? parsed.todayMemorizedAyahs || 0 : 0,
+        todayDateKey: today,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    dailyAyahGoal: 5,
+    targetSurahNumbers: [1, 112, 113, 114, 108, 103, 67],
+    reminderTime: '06:30',
+    remindersEnabled: false,
+    todayMemorizedAyahs: 0,
+    todayDateKey: today,
+  };
+}
+
+export function saveHifzPlan(plan: HifzPlanConfig): void {
+  try {
+    localStorage.setItem(HIFZ_PLAN_KEY, JSON.stringify(plan));
+  } catch {
+    // ignore
+  }
+  const currentUser = auth?.currentUser;
+  if (db && currentUser) {
+    setDoc(doc(db, 'users', currentUser.uid, 'hifz', 'plan'), plan, { merge: true }).catch(() => {});
+  }
+}
+
+export function getNotificationPreferences(): NotificationPreferences {
+  try {
+    const raw = localStorage.getItem(NOTIF_PREFS_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // ignore
+  }
+  return {
+    prayerReminders: false,
+    hifzReviewReminder: localStorage.getItem('odiljon_daily_reminder') === 'true',
+    dailyWirdReminder: false,
+    reminderTime: '06:30',
+    quietHoursEnabled: true,
+  };
+}
+
+export function saveNotificationPreferences(prefs: NotificationPreferences): void {
+  try {
+    localStorage.setItem(NOTIF_PREFS_KEY, JSON.stringify(prefs));
+    localStorage.setItem('odiljon_daily_reminder', String(prefs.hifzReviewReminder));
+  } catch {
+    // ignore
+  }
+  const currentUser = auth?.currentUser;
+  if (db && currentUser) {
+    setDoc(doc(db, 'users', currentUser.uid, 'notifications', 'prefs'), prefs, { merge: true }).catch(
+      () => {}
+    );
+  }
+}
+
+
 

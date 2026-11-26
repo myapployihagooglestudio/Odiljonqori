@@ -80,9 +80,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
         <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
           {(
             [
+              { id: 'profile', label: 'Profil va Statistika' },
               { id: 'favorites', label: 'Sevimlilar' },
               { id: 'history', label: 'Tinglash tarixi' },
-              { id: 'settings', label: 'Sozlamalar va Mavzu' },
+              { id: 'settings', label: 'Bildirishnomalar va Sozlamalar' },
               { id: 'admin', label: 'Boshqaruv Markazi' },
             ] as Array<{ id: PrimaryRoute; label: string }>
           ).map((item) => (

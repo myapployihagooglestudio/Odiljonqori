@@ -73,8 +73,9 @@ export const FullAudioPlayerModal: React.FC = () => {
 
   const cycleRepeat = () => {
     triggerHaptic('light');
-    if (repeatMode === 'off') setRepeatMode('playlist');
-    else if (repeatMode === 'playlist') setRepeatMode('surah');
+    if (repeatMode === 'off') setRepeatMode('ayah');
+    else if (repeatMode === 'ayah') setRepeatMode('surah');
+    else if (repeatMode === 'surah') setRepeatMode('playlist');
     else setRepeatMode('off');
   };
 
@@ -356,7 +357,7 @@ export const FullAudioPlayerModal: React.FC = () => {
                 </button>
               </div>
 
-              {/* Repeat Mode */}
+              {/* Repeat Mode (Off -> Ayah -> Surah -> Playlist) */}
               <button
                 type="button"
                 onClick={cycleRepeat}
@@ -364,20 +365,25 @@ export const FullAudioPlayerModal: React.FC = () => {
                 title={
                   repeatMode === 'off'
                     ? "Takrorlash: O'chirilgan"
+                    : repeatMode === 'ayah'
+                    ? 'Takrorlash: Joriy oyatni takrorlash (Hifz)'
                     : repeatMode === 'surah'
                     ? 'Takrorlash: Surani takrorlash'
                     : 'Takrorlash: Ketma-ket tinglash'
                 }
-                className={`min-w-[44px] min-h-[44px] rounded-xl border flex items-center justify-center transition-colors ${
+                className={`min-w-[44px] min-h-[44px] px-2.5 rounded-xl border flex items-center justify-center gap-1 transition-colors ${
                   repeatMode !== 'off'
                     ? 'bg-[var(--accent-primary-soft)] border-[var(--border-strong)] text-[var(--text-accent)]'
                     : 'surface-card text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                {repeatMode === 'surah' ? (
+                {repeatMode === 'surah' || repeatMode === 'ayah' ? (
                   <Repeat1 className="w-5 h-5" />
                 ) : (
                   <Repeat className="w-5 h-5" />
+                )}
+                {repeatMode === 'ayah' && (
+                  <span className="text-[10px] font-bold">Oyat</span>
                 )}
               </button>
             </div>
