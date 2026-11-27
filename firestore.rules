@@ -109,19 +109,36 @@ service cloud.firestore {
       }
     }
 
-    // System healthcheck is readable for live connectivity probes; admin_owner is strictly server-written
+    // System healthcheck is readable for live connectivity probes; admin write only
     match /system/healthcheck {
       allow read: if true;
       allow write: if isAdmin();
     }
 
+    // Server-managed single owner & hashed admin credentials: NEVER readable or writable from browsers
     match /system/admin_owner {
+      allow read, write: if false;
+    }
+
+    match /system/admin_credentials {
+      allow read, write: if false;
+    }
+
+    // Server-managed backup metadata: admin read-only, server Admin SDK writes only
+    match /system/backup_metadata {
       allow read: if isAdmin();
       allow write: if false;
     }
 
-    match /system/{docId} {
-      allow read, write: if isAdmin();
+    // Server-only live write/read/delete probe documents
+    match /_diagnostics/{docId} {
+      allow read, write: if false;
+    }
+
+    // Immutable pre-restore snapshots created exclusively by server Admin SDK
+    match /system_snapshots/{snapshotId} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
   }
 }

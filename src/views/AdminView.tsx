@@ -29,7 +29,11 @@ import {
   Server,
   KeyRound,
   ShieldAlert,
-  Cloud
+  Cloud,
+  User,
+  RotateCcw,
+  History,
+  AlertTriangle
 } from 'lucide-react';
 
 import { Surah, Ayah, AdminLog } from '../types/quran';
@@ -39,12 +43,14 @@ import {
   getAyahsForSurahNumber, 
   saveAyahsForSurah, 
   getAdminLogs, 
-  exportFullDatabaseBackup, 
-  importFullDatabaseBackup, 
   testFirestoreConnection,
   testStorageConnection,
   uploadSurahAudio,
-  removeSurahAudio
+  removeSurahAudio,
+  getPendingWrites,
+  retryPendingWrites,
+  discardPendingWrite,
+  type PendingWriteItem
 } from '../services/storageService';
 import { 
   firebaseConfigSource,
@@ -58,6 +64,10 @@ import {
   getAdminAuthStatus,
   signInAdminWithGoogle,
   bootstrapPermanentAdminWithGoogle,
+  loginAdminWithPassword,
+  bootstrapAdminPassword,
+  changeAdminPassword,
+  recoverAdminPasswordWithGoogle,
   verifyPermanentAdminSession,
   logoutPermanentAdmin,
   revokeAllAdminSessions,
@@ -66,6 +76,13 @@ import {
   type AdminAuthStatus,
   type AdminServerDiagnostics
 } from '../services/adminAuthService';
+import {
+  downloadServerBackup,
+  fetchServerSnapshots,
+  restoreServerBackup,
+  type ServerBackupPayload,
+  type ServerSnapshotSummary
+} from '../services/cmsService';
 import { AdminCmsPanel } from '../components/admin/AdminCmsPanel';
 
 const CONFIG_SOURCE_LABELS: Record<FirebaseConfigSource, string> = {
@@ -81,10 +98,28 @@ export const AdminView: React.FC = () => {
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
   
-  // One-time owner bootstrap confirmation code (only shown when bootstrapMethod === 'bootstrap_code')
+  // One-time owner bootstrap confirmation code & Username/Password auth state
+  const [loginMode, setLoginMode] = useState<'password' | 'google' | 'recover'>('password');
+  const [loginUsername, setLoginUsername] = useState('menageradmin');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [bootstrapConfirmPassword, setBootstrapConfirmPassword] = useState('');
   const [bootstrapCode, setBootstrapCode] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authInfo, setAuthInfo] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  // Forced & voluntary password rotation state
+  const [currentPasswordInput, setCurrentPasswordInput] = useState('');
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmNewPasswordInput, setConfirmNewPasswordInput] = useState('');
+  const [passwordChangeError, setPasswordChangeError] = useState<string | null>(null);
+  const [passwordChangeSubmitting, setPasswordChangeSubmitting] = useState(false);
+  const [showChangePasswordBox, setShowChangePasswordBox] = useState(false);
+
+  // Google Owner password recovery state
+  const [recoverUsername, setRecoverUsername] = useState('menageradmin');
+  const [recoverNewPassword, setRecoverNewPassword] = useState('');
+  const [recoverConfirmPassword, setRecoverConfirmPassword] = useState('');
 
   // Workspace state
   const [activeTab, setActiveTab] = useState<'surahs' | 'sync_studio' | 'firebase_backup' | 'logs' | 'cms_manage'>('surahs');
@@ -94,6 +129,19 @@ export const AdminView: React.FC = () => {
   const [selectedSurah, setSelectedSurah] = useState<Surah | null>(null);
   const [confirmRemoveAudio, setConfirmRemoveAudio] = useState(false);
   const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
+
+  // Unsaved pending Firestore write retry queue
+  const [pendingWrites, setPendingWrites] = useState<PendingWriteItem[]>(() => getPendingWrites());
+  const [isRetryingPending, setIsRetryingPending] = useState(false);
+
+  // Server backup, audio audit & snapshot-first restore state
+  const [snapshots, setSnapshots] = useState<ServerSnapshotSummary[]>([]);
+  const [lastBackupAudioAudit, setLastBackupAudioAudit] = useState<ServerBackupPayload['audioIntegrity'] | null>(null);
+  const [pendingRestorePayload, setPendingRestorePayload] = useState<any | null>(null);
+  const [pendingRestoreFileName, setPendingRestoreFileName] = useState<string | null>(null);
+  const [confirmRestoreChecked, setConfirmRestoreChecked] = useState(false);
+  const [isBackingUp, setIsBackingUp] = useState(false);
+  const [isRestoring, setIsRestoring] = useState(false);
 
   // Audio Upload state
   const [audioFileToUpload, setAudioFileToUpload] = useState<File | null>(null);
@@ -139,20 +187,24 @@ export const AdminView: React.FC = () => {
       if (forceRefresh) {
         await syncServerFirebaseConfig();
       }
-      const [srvRes, fsProbe] = await Promise.all([
+      const [srvRes, fsProbe, snapRes] = await Promise.all([
         fetchAdminDiagnostics(forceRefresh),
         testFirestoreConnection(),
+        fetchServerSnapshots(),
       ]);
       const storageProbe = testStorageConnection();
 
       if (srvRes.ok && srvRes.data) {
         setServerDiagnostics(srvRes.data);
       }
+      if (snapRes.ok) {
+        setSnapshots(snapRes.snapshots);
+      }
       setClientFirestoreStatus(fsProbe);
       setClientStorageStatus(storageProbe);
       setActiveConfigSource(firebaseConfigSource);
       setActiveConfigError(firebaseConfigError);
-      if (fsProbe.connected || srvRes.data?.services.firestore.ok) {
+      if (fsProbe.connected || srvRes.data?.services.firestoreWrite?.ok) {
         setLastDiagnosticRunAt(new Date().toISOString());
       }
     } finally {
@@ -178,7 +230,7 @@ export const AdminView: React.FC = () => {
 
       if (res.authenticated && res.admin) {
         setAdminIdentity(res.admin);
-        if (isInitial) {
+        if (isInitial && !res.admin.passwordChangeRequired) {
           loadData();
           runLiveDiagnostics(false);
         }
@@ -207,6 +259,7 @@ export const AdminView: React.FC = () => {
   const loadData = () => {
     getAllSurahs({ includeUnpublished: true }).then(setSurahs);
     getAdminLogs().then(setLogs);
+    setPendingWrites(getPendingWrites());
   };
 
   useEffect(() => {
@@ -224,9 +277,141 @@ export const AdminView: React.FC = () => {
     return () => audio.removeEventListener('timeupdate', handleTime);
   }, [studioAudioRef.current]);
 
+  // Handle Server-Side Username/Password Login
+  const handlePasswordLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthInfo(null);
+    if (!loginUsername.trim() || !loginPassword) {
+      setAuthError("Foydalanuvchi nomi va parolni kiriting.");
+      return;
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const result = await loginAdminWithPassword(loginUsername, loginPassword);
+      if (result.authenticated && result.admin) {
+        setLoginPassword('');
+        setAdminIdentity(result.admin);
+        if (!result.admin.passwordChangeRequired) {
+          setFeedbackMessage({
+            text: result.message || 'Boshqaruv markaziga muvaffaqiyatli kirdingiz!',
+          });
+          loadData();
+          runLiveDiagnostics(false);
+          setTimeout(() => setFeedbackMessage(null), 4000);
+        }
+      } else {
+        if (result.passwordSetupRequired) {
+          await refreshAuthStatus();
+        }
+        setAuthError(result.error || "Foydalanuvchi nomi yoki parol noto'g'ri.");
+      }
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  // Handle One-Time Initial Username/Password Bootstrap (never hardcoded)
+  const handlePasswordBootstrap = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthInfo(null);
+    if (!loginUsername.trim() || loginPassword.length < 8) {
+      setAuthError("Login va kamida 8 belgili dastlabki parolni kiriting.");
+      return;
+    }
+    if (loginPassword !== bootstrapConfirmPassword) {
+      setAuthError("Kiritilgan parollar bir-biriga mos kelmadi.");
+      return;
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const requireGoogleProof = Boolean(authStatus?.ownerConfigured);
+      const result = await bootstrapAdminPassword(loginUsername, loginPassword, requireGoogleProof);
+      if (result.authenticated && result.admin) {
+        setLoginPassword('');
+        setBootstrapConfirmPassword('');
+        setAdminIdentity(result.admin);
+        await refreshAuthStatus();
+      } else {
+        setAuthError(result.error || "Boshlang'ich parol hisobini sozlab bo'lmadi.");
+      }
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  // Handle Mandatory or Voluntary Strong Password Rotation
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordChangeError(null);
+    if (!currentPasswordInput || !newPasswordInput) {
+      setPasswordChangeError("Joriy parol va yangi kuchli parolni kiriting.");
+      return;
+    }
+    if (newPasswordInput !== confirmNewPasswordInput) {
+      setPasswordChangeError("Yangi parol va tasdiqlash paroli mos kelmadi.");
+      return;
+    }
+
+    setPasswordChangeSubmitting(true);
+    try {
+      const result = await changeAdminPassword(currentPasswordInput, newPasswordInput);
+      if (result.authenticated && result.admin) {
+        setCurrentPasswordInput('');
+        setNewPasswordInput('');
+        setConfirmNewPasswordInput('');
+        setShowChangePasswordBox(false);
+        setAdminIdentity(result.admin);
+        await refreshAuthStatus();
+        setFeedbackMessage({
+          text: result.message || 'Parol muvaffaqiyatli yangilandi va eski sessiyalar bekor qilindi!',
+        });
+        loadData();
+        runLiveDiagnostics(true);
+        setTimeout(() => setFeedbackMessage(null), 5000);
+      } else {
+        setPasswordChangeError(result.error || "Parolni almashtirishda xatolik yuz berdi.");
+      }
+    } finally {
+      setPasswordChangeSubmitting(false);
+    }
+  };
+
+  // Handle Verified Google Owner Password Recovery
+  const handleRecoverPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthInfo(null);
+    if (!recoverNewPassword || recoverNewPassword !== recoverConfirmPassword) {
+      setAuthError("Yangi parol va tasdiqlash paroli bir-biriga mos bo'lishi shart.");
+      return;
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const res = await recoverAdminPasswordWithGoogle(recoverNewPassword, recoverUsername);
+      if (res.success) {
+        setRecoverNewPassword('');
+        setRecoverConfirmPassword('');
+        if (res.username) setLoginUsername(res.username);
+        setAuthInfo(res.message || "Parol tiklandi. Endi yangi parol bilan kiring.");
+        setLoginMode('password');
+        await refreshAuthStatus();
+      } else {
+        setAuthError(res.error || 'Parolni tiklash rad etildi.');
+      }
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
   // Handle Verified Permanent Owner Google Sign-In
   const handleGoogleSignIn = async () => {
     setAuthError(null);
+    setAuthInfo(null);
     setAuthSubmitting(true);
     try {
       const result = await signInAdminWithGoogle();
@@ -300,12 +485,37 @@ export const AdminView: React.FC = () => {
     await refreshAuthStatus();
   };
 
+  // Retry Pending Unsaved Firestore Writes
+  const handleRetryPendingWrites = async () => {
+    setIsRetryingPending(true);
+    try {
+      const res = await retryPendingWrites(adminIdentity);
+      setPendingWrites(res.remaining);
+      if (res.failed === 0 && res.succeeded > 0) {
+        setFeedbackMessage({
+          text: `${res.succeeded} ta kutilayotgan o'zgarish Firestore'ga muvaffaqiyatli saqlandi!`,
+        });
+        loadData();
+      } else {
+        setFeedbackMessage({
+          text:
+            res.lastError ||
+            `${res.succeeded} ta saqlandi, ${res.failed} ta hali ham Firestore'ga yozilmadi.`,
+          isError: true,
+        });
+      }
+    } finally {
+      setIsRetryingPending(false);
+    }
+  };
+
   // Surah Edit Save
   const handleSaveSurah = async () => {
     if (!selectedSurah) return;
     setFeedbackMessage({ text: "Firestore'ga saqlanmoqda..." });
 
     const res = await updateSurah(selectedSurah, adminIdentity);
+    setPendingWrites(getPendingWrites());
     if (res.success) {
       setFeedbackMessage({ text: "Sura ma'lumotlari haqiqiy Firestore bazasiga muvaffaqiyatli saqlandi!" });
       loadData();
@@ -402,6 +612,7 @@ export const AdminView: React.FC = () => {
   const handleSaveAyahTimestamps = async () => {
     setFeedbackMessage({ text: "Oyatlar vaqti Firestore'ga yozilmoqda..." });
     const res = await saveAyahsForSurah(syncSurahNumber, syncAyahs, adminIdentity);
+    setPendingWrites(getPendingWrites());
     if (res.success) {
       setFeedbackMessage({ text: "Oyat vaqtlari Firestore subcollection'ga muvaffaqiyatli saqlandi!" });
       loadData();
@@ -411,41 +622,101 @@ export const AdminView: React.FC = () => {
     }
   };
 
-  // Refresh automatic diagnostics (ADC, IAM, Firestore, Auth, Storage)
+  // Refresh automatic diagnostics (ADC, IAM, Firestore Read/Write, Auth, Storage)
   const handleRefreshDiagnostics = async () => {
     setFeedbackMessage({ text: 'Cloud Run ADC va Firebase jonli diagnostikasi tekshirilmoqda...' });
     await runLiveDiagnostics(true);
-    setFeedbackMessage({ text: 'Jonli diagnostika yangilandi.' });
+    setFeedbackMessage({ text: 'Jonli 12-bandlik diagnostika yangilandi.' });
     setTimeout(() => setFeedbackMessage(null), 3500);
   };
 
-  // Download Backup JSON
+  // Download Server Backup JSON (with Audio-Storage Integrity Audit)
   const handleDownloadBackup = async () => {
-    const jsonStr = await exportFullDatabaseBackup();
-    const blob = new Blob([jsonStr], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `odiljon_qori_quran_backup_${new Date().toISOString().split('T')[0]}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setIsBackingUp(true);
+    try {
+      const res = await downloadServerBackup();
+      if (!res.ok || !res.backup) {
+        setFeedbackMessage({ text: res.error || "Server zaxirasini olib bo'lmadi.", isError: true });
+        return;
+      }
+
+      setLastBackupAudioAudit(res.backup.audioIntegrity);
+      const blob = new Blob([JSON.stringify(res.backup, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `odiljon_qori_server_backup_${new Date().toISOString().split('T')[0]}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+
+      setFeedbackMessage({
+        text: `Server zaxirasi yuklab olindi (audio tekshiruvi: ${res.backup.audioIntegrity.warningsCount} ta ogohlantirish).`,
+      });
+      await runLiveDiagnostics(false);
+    } finally {
+      setIsBackingUp(false);
+    }
   };
 
-  // Import Backup JSON
-  const handleImportBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Parse Backup JSON File for Confirmed Snapshot-First Restore
+  const handleSelectRestoreFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = async (event) => {
-      const content = event.target?.result as string;
-      const res = await importFullDatabaseBackup(content, adminIdentity);
-      setFeedbackMessage({ text: res.message, isError: !res.success });
-      if (res.success) {
-        loadData();
+    reader.onload = (event) => {
+      try {
+        const parsed = JSON.parse(String(event.target?.result || ''));
+        if (!parsed || typeof parsed !== 'object' || !parsed.collections) {
+          setPendingRestorePayload(null);
+          setPendingRestoreFileName(null);
+          setFeedbackMessage({
+            text: "Yaroqsiz zaxira fayli: server backup formatidagi 'collections' bo'limi topilmadi.",
+            isError: true,
+          });
+          return;
+        }
+        setPendingRestorePayload(parsed);
+        setPendingRestoreFileName(file.name);
+        setConfirmRestoreChecked(false);
+      } catch {
+        setPendingRestorePayload(null);
+        setPendingRestoreFileName(null);
+        setFeedbackMessage({
+          text: "JSON faylni o'qib bo'lmadi. To'g'ri zaxira faylini tanlang.",
+          isError: true,
+        });
       }
     };
     reader.readAsText(file);
+  };
+
+  // Execute Snapshot-First Server Restore
+  const handleExecuteServerRestore = async () => {
+    if (!pendingRestorePayload || !confirmRestoreChecked) return;
+    setIsRestoring(true);
+    try {
+      const res = await restoreServerBackup(pendingRestorePayload, true);
+      if (res.ok) {
+        setPendingRestorePayload(null);
+        setPendingRestoreFileName(null);
+        setConfirmRestoreChecked(false);
+        setFeedbackMessage({
+          text:
+            res.message ||
+            `Pre-restore snapshot (${res.snapshotId}) yaratilib zaxira muvaffaqiyatli tiklandi!`,
+        });
+        loadData();
+        await runLiveDiagnostics(true);
+      } else {
+        setFeedbackMessage({
+          text: res.error || "Zaxirani tiklashda xatolik yuz berdi.",
+          isError: true,
+        });
+      }
+    } finally {
+      setIsRestoring(false);
+    }
   };
 
   // ==========================================
@@ -461,10 +732,13 @@ export const AdminView: React.FC = () => {
     );
   }
 
-  // Strictly require verified server-authenticated permanent owner session
+  // Strictly require verified server-authenticated permanent admin session
   if (!adminIdentity) {
     const firebaseReady = Boolean(authStatus?.firebaseConfigured && isFirebaseActive);
-    const isBootstrap = Boolean(authStatus?.bootstrapRequired);
+    const isGoogleBootstrap = Boolean(authStatus?.bootstrapRequired);
+    const needsInitialPasswordBootstrap = Boolean(
+      authStatus && !authStatus.passwordAuthConfigured && !authStatus.envBootstrapAvailable
+    );
 
     return (
       <div className="max-w-lg mx-auto my-10 p-6 sm:p-8 rounded-3xl surface-elevated text-[var(--text-primary)] space-y-6">
@@ -473,12 +747,44 @@ export const AdminView: React.FC = () => {
             <ShieldCheck className="w-7 h-7 text-[var(--text-accent)]" />
           </div>
           <h2 className="text-xl font-bold text-[var(--text-primary)]">
-            {isBootstrap ? 'Bosh Administratorni Biriktirish' : 'Boshqaruv Markaziga Kirish'}
+            Boshqaruv Markaziga Kirish
           </h2>
           <p className="text-xs text-[var(--text-muted)]">
-            ODILJON QORI — Zero-Secrets Google Identity &amp; Cloud Run ADC himoyasi
+            ODILJON QORI — Server-Side scrypt, HttpOnly Sessiya va Google Owner himoyasi
           </p>
         </div>
+
+        {/* Auth Method Tabs */}
+        <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] text-xs font-semibold">
+          {[
+            { id: 'password', label: 'Login & Parol' },
+            { id: 'google', label: 'Google Egasi' },
+            { id: 'recover', label: 'Parolni Tiklash' },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setLoginMode(tab.id as any);
+                setAuthError(null);
+              }}
+              className={`min-h-[38px] rounded-xl px-2 transition-colors ${
+                loginMode === tab.id
+                  ? 'bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {authInfo && (
+          <div className="p-3.5 rounded-xl bg-[var(--state-success-bg)] border border-[var(--state-success)]/40 text-[var(--state-success)] text-xs flex items-start gap-2.5">
+            <CheckCircle2 className="w-4 h-4 flex-shrink-0 mt-0.5" />
+            <span>{authInfo}</span>
+          </div>
+        )}
 
         {authError && (
           <div className="p-3.5 rounded-xl bg-[var(--state-danger-bg)] border border-[var(--state-danger)]/40 text-[var(--state-danger)] text-xs flex items-start gap-2.5">
@@ -487,110 +793,396 @@ export const AdminView: React.FC = () => {
           </div>
         )}
 
-        {!firebaseReady ? (
-          <div className="space-y-4">
-            <div className="p-4 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] space-y-2.5 text-xs">
-              <div className="flex items-center gap-2 font-bold text-[var(--state-warning)]">
-                <Cloud className="w-4 h-4 shrink-0" />
-                <span>Firebase Web App konfiguratsiyasi hali aniqlanmadi</span>
+        {/* TAB A: SERVER-SIDE USERNAME & PASSWORD LOGIN / ONE-TIME BOOTSTRAP */}
+        {loginMode === 'password' && (
+          needsInitialPasswordBootstrap ? (
+            <form onSubmit={handlePasswordBootstrap} className="space-y-4">
+              <div className="p-4 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs text-[var(--text-secondary)] space-y-1.5">
+                <p className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5 text-[var(--text-accent)]" />
+                  <span>Bir martalik Administrator Login/Parol sozlash</span>
+                </p>
+                <p className="leading-relaxed">
+                  Tizimda hali parol hisobi o&apos;rnatilmagan. Yagona bosh administrator uchun foydalanuvchi nomi va dastlabki parolni o&apos;rnating — server uni <span className="font-mono">scrypt</span> bilan xeshlab saqlaydi va bu sahifa abadiy qulflanadi.
+                </p>
+                {authStatus?.ownerConfigured && (
+                  <p className="text-[11px] text-[var(--text-accent)] font-medium">
+                    Google bosh egasi allaqachon biriktirilgan: saqlashda Google egasi shaxsi qo&apos;shimcha tasdiqlanadi.
+                  </p>
+                )}
               </div>
-              <p className="text-[var(--text-secondary)] leading-relaxed">
-                {authStatus?.discoveryMessage ||
-                  activeConfigError ||
-                  "Server Cloud Run ADC orqali Firebase Web App konfiguratsiyasini avtomatik aniqlashga urindi, ammo ruxsat yoki loyiha ID hali biriktirilmagan."}
-              </p>
-              <div className="pt-2 border-t border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)] space-y-1">
-                <p className="font-semibold text-[var(--text-primary)]">Bir martalik infratuzilma sharti:</p>
-                <p>1. Google Cloud loyihasida <span className="font-mono">firebase.googleapis.com</span> API ni yoqing va Cloud Run Service Account&apos;ga <span className="font-mono">roles/firebase.viewer</span> bering.</p>
-                <p>2. Yoki ommaviy Web App parametrlarini (<span className="font-mono">VITE_FIREBASE_*</span>) muhitga ulang. Hech qanday maxfiy kalit yoki parol kiritish shart emas.</p>
-              </div>
-            </div>
 
-            <button
-              type="button"
-              onClick={async () => {
-                setAuthError(null);
-                await syncServerFirebaseConfig();
-                await refreshAuthStatus();
-              }}
-              className="w-full min-h-[44px] py-2.5 rounded-xl surface-card border border-[var(--border-default)] text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--border-strong)] flex items-center justify-center gap-2"
-            >
-              <RefreshCw className="w-4 h-4" />
-              <span>Konfiguratsiyani qayta tekshirish</span>
-            </button>
-          </div>
-        ) : isBootstrap ? (
-          <form onSubmit={handleOwnerBootstrap} className="space-y-4">
-            <div className="p-4 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs text-[var(--text-secondary)] space-y-1.5">
-              <p className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-                <KeyRound className="w-3.5 h-3.5 text-[var(--text-accent)]" />
-                <span>Bir martalik boshlang&apos;ich tasdiqlash (Owner Bootstrap)</span>
-              </p>
-              <p className="leading-relaxed">
-                {authStatus?.bootstrapMethod === 'owner_email'
-                  ? "Tizimda hali bosh administrator biriktirilmagan. Oldindan belgilangan tasdiqlangan Google hisobingiz bilan kiring — ushbu hisob yagona doimiy administrator sifatida qulflanadi."
-                  : "Tizimda hali bosh administrator biriktirilmagan. Begona shaxslar kirishini oldini olish uchun Cloud Run server loglarida ko'rsatilgan bir martalik kodni kiriting va Google hisobingiz bilan tasdiqlang."}
-              </p>
-            </div>
-
-            {authStatus?.bootstrapMethod === 'bootstrap_code' && (
               <div>
-                <label
-                  htmlFor="admin-bootstrap-code"
-                  className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium"
-                >
-                  Bir martalik server tasdiqlash kodi (Cloud Run Logs)
+                <label htmlFor="bootstrap-admin-user" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+                  Administrator logini
                 </label>
                 <div className="relative">
-                  <Lock className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <User className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
-                    id="admin-bootstrap-code"
+                    id="bootstrap-admin-user"
                     type="text"
-                    autoComplete="off"
-                    value={bootstrapCode}
-                    onChange={(e) => setBootstrapCode(e.target.value)}
-                    placeholder="XXXXXX-XXXXXX-XXXXXX-XXXXXX"
-                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm font-mono uppercase text-[var(--text-primary)] focus:border-[var(--border-strong)]"
+                    autoComplete="username"
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    placeholder="menageradmin"
+                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)]"
                     required
                   />
                 </div>
               </div>
-            )}
 
-            <button
-              type="submit"
-              disabled={authSubmitting}
-              className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 transition-opacity disabled:opacity-50 tactile-press flex items-center justify-center gap-2"
-            >
-              <ShieldCheck className="w-4 h-4" />
-              <span>
-                {authSubmitting
-                  ? 'Google shaxsi tasdiqlanmoqda...'
-                  : 'Google hisobi bilan Bosh Administratorni tasdiqlash'}
-              </span>
-            </button>
-          </form>
-        ) : (
-          <div className="space-y-4">
+              <div>
+                <label htmlFor="bootstrap-admin-pass" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+                  Dastlabki parol (kamida 8 belgi)
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="bootstrap-admin-pass"
+                    type="password"
+                    autoComplete="new-password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Dastlabki parolni kiriting"
+                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)]"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="bootstrap-admin-pass-confirm" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+                  Parolni tasdiqlang
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="bootstrap-admin-pass-confirm"
+                    type="password"
+                    autoComplete="new-password"
+                    value={bootstrapConfirmPassword}
+                    onChange={(e) => setBootstrapConfirmPassword(e.target.value)}
+                    placeholder="Parolni qayta kiriting"
+                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)]"
+                    required
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={authSubmitting}
+                className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 transition-opacity disabled:opacity-50 tactile-press flex items-center justify-center gap-2"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>{authSubmitting ? 'Saqlanmoqda...' : 'Bir martalik Administratorni sozlash'}</span>
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handlePasswordLogin} className="space-y-4">
+              <div className="p-3.5 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs text-[var(--text-secondary)] leading-relaxed">
+                Parol faqat serverda <span className="font-mono">scrypt</span> xesh bilan tekshiriladi va <span className="font-mono">HttpOnly</span> cookie sessiyasi beriladi. Birinchi kirishda kuchli parolga majburiy almashtirish talab qilinadi.
+              </div>
+
+              <div>
+                <label htmlFor="admin-username" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+                  Foydalanuvchi nomi (Login)
+                </label>
+                <div className="relative">
+                  <User className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="admin-username"
+                    type="text"
+                    autoComplete="username"
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    placeholder="menageradmin"
+                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)]"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="admin-password" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+                  Parol
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="admin-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Parolingizni kiriting"
+                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)] focus:border-[var(--border-strong)]"
+                    required
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={authSubmitting}
+                className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 transition-opacity disabled:opacity-50 tactile-press flex items-center justify-center gap-2"
+              >
+                <Lock className="w-4 h-4" />
+                <span>{authSubmitting ? 'Tekshirilmoqda...' : 'Tizimga kirish'}</span>
+              </button>
+            </form>
+          )
+        )}
+
+        {/* TAB B: GOOGLE PERMANENT OWNER SIGN-IN / BOOTSTRAP */}
+        {loginMode === 'google' && (
+          !firebaseReady ? (
+            <div className="space-y-4">
+              <div className="p-4 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] space-y-2.5 text-xs">
+                <div className="flex items-center gap-2 font-bold text-[var(--state-warning)]">
+                  <Cloud className="w-4 h-4 shrink-0" />
+                  <span>Firebase Web App konfiguratsiyasi hali aniqlanmadi</span>
+                </div>
+                <p className="text-[var(--text-secondary)] leading-relaxed">
+                  {authStatus?.discoveryMessage ||
+                    activeConfigError ||
+                    "Server Cloud Run ADC orqali Firebase Web App konfiguratsiyasini avtomatik aniqlashga urindi, ammo ruxsat yoki loyiha ID hali biriktirilmagan."}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  setAuthError(null);
+                  await syncServerFirebaseConfig();
+                  await refreshAuthStatus();
+                }}
+                className="w-full min-h-[44px] py-2.5 rounded-xl surface-card border border-[var(--border-default)] text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--border-strong)] flex items-center justify-center gap-2"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>Konfiguratsiyani qayta tekshirish</span>
+              </button>
+            </div>
+          ) : isGoogleBootstrap ? (
+            <form onSubmit={handleOwnerBootstrap} className="space-y-4">
+              <div className="p-4 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs text-[var(--text-secondary)] space-y-1.5">
+                <p className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5 text-[var(--text-accent)]" />
+                  <span>Bir martalik Google Egasi tasdiqlash (Owner Bootstrap)</span>
+                </p>
+                <p className="leading-relaxed">
+                  {authStatus?.bootstrapMethod === 'owner_email'
+                    ? "Belgilangan Google hisobingiz bilan kiring — ushbu hisob yagona doimiy administrator sifatida qulflanadi."
+                    : "Cloud Run server loglarida ko'rsatilgan bir martalik kodni kiriting va Google hisobingiz bilan tasdiqlang."}
+                </p>
+              </div>
+
+              {authStatus?.bootstrapMethod === 'bootstrap_code' && (
+                <div>
+                  <label htmlFor="admin-bootstrap-code" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+                    Bir martalik server tasdiqlash kodi (Cloud Run Logs)
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="admin-bootstrap-code"
+                      type="text"
+                      autoComplete="off"
+                      value={bootstrapCode}
+                      onChange={(e) => setBootstrapCode(e.target.value)}
+                      placeholder="XXXXXX-XXXXXX-XXXXXX-XXXXXX"
+                      className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm font-mono uppercase text-[var(--text-primary)] focus:border-[var(--border-strong)]"
+                      required
+                    />
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authSubmitting}
+                className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 transition-opacity disabled:opacity-50 tactile-press flex items-center justify-center gap-2"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>
+                  {authSubmitting
+                    ? 'Google shaxsi tasdiqlanmoqda...'
+                    : 'Google hisobi bilan Bosh Administratorni tasdiqlash'}
+                </span>
+              </button>
+            </form>
+          ) : (
+            <div className="space-y-4">
+              <div className="p-4 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs text-[var(--text-secondary)] leading-relaxed">
+                Boshqaruv markaziga biriktirilgan yagona doimiy Google egasi hisobi orqali kirish.
+              </div>
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                disabled={authSubmitting}
+                className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 transition-opacity disabled:opacity-50 tactile-press flex items-center justify-center gap-2"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>{authSubmitting ? 'Google hisobi tekshirilmoqda...' : 'Google hisobi bilan kirish'}</span>
+              </button>
+            </div>
+          )
+        )}
+
+        {/* TAB C: VERIFIED GOOGLE OWNER PASSWORD RECOVERY */}
+        {loginMode === 'recover' && (
+          <form onSubmit={handleRecoverPassword} className="space-y-4">
             <div className="p-4 rounded-2xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs text-[var(--text-secondary)] leading-relaxed">
-              Boshqaruv markazi faqat yagona doimiy tizim egasi uchun himoyalangan. Parolsiz, xavfsiz HttpOnly sessiya va Google Identity orqali kiring.
+              Parolni tiklash faqat tizimga biriktirilgan <strong>tasdiqlangan Google bosh egasi</strong> shaxsi orqali ruxsat etiladi. Barcha eski sessiyalar avtomatik bekor qilinadi.
+            </div>
+
+            <div>
+              <label htmlFor="recover-admin-user" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+                Administrator logini
+              </label>
+              <input
+                id="recover-admin-user"
+                type="text"
+                value={recoverUsername}
+                onChange={(e) => setRecoverUsername(e.target.value)}
+                placeholder="menageradmin"
+                className="w-full min-h-[44px] px-3.5 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="recover-new-pass" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+                Yangi kuchli parol (kamida 10 belgi, katta/kichik harf va raqam)
+              </label>
+              <input
+                id="recover-new-pass"
+                type="password"
+                autoComplete="new-password"
+                value={recoverNewPassword}
+                onChange={(e) => setRecoverNewPassword(e.target.value)}
+                placeholder="Yangi kuchli parol"
+                className="w-full min-h-[44px] px-3.5 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)]"
+                required
+              />
+            </div>
+
+            <div>
+              <label htmlFor="recover-confirm-pass" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+                Yangi parolni tasdiqlang
+              </label>
+              <input
+                id="recover-confirm-pass"
+                type="password"
+                autoComplete="new-password"
+                value={recoverConfirmPassword}
+                onChange={(e) => setRecoverConfirmPassword(e.target.value)}
+                placeholder="Yangi parolni qayta kiriting"
+                className="w-full min-h-[44px] px-3.5 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)]"
+                required
+              />
             </div>
 
             <button
-              type="button"
-              onClick={handleGoogleSignIn}
-              disabled={authSubmitting}
-              className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 transition-opacity disabled:opacity-50 tactile-press flex items-center justify-center gap-2"
+              type="submit"
+              disabled={authSubmitting || !firebaseReady}
+              className="w-full min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 disabled:opacity-50 flex items-center justify-center gap-2"
             >
-              <ShieldCheck className="w-4 h-4" />
-              <span>
-                {authSubmitting
-                  ? 'Google hisobi tekshirilmoqda...'
-                  : 'Google hisobi bilan kirish'}
-              </span>
+              <KeyRound className="w-4 h-4" />
+              <span>{authSubmitting ? 'Tasdiqlanmoqda...' : 'Google Egasi orqali parolni tiklash'}</span>
             </button>
+          </form>
+        )}
+      </div>
+    );
+  }
+
+  // ==========================================
+  // VIEW: MANDATORY FIRST-LOGIN PASSWORD ROTATION GATE
+  // ==========================================
+  if (adminIdentity.passwordChangeRequired) {
+    return (
+      <div className="max-w-lg mx-auto my-10 p-6 sm:p-8 rounded-3xl surface-elevated text-[var(--text-primary)] space-y-6">
+        <div className="text-center space-y-2">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-[var(--state-warning-bg)] border border-[var(--state-warning)]/40 flex items-center justify-center">
+            <KeyRound className="w-7 h-7 text-[var(--state-warning)]" />
+          </div>
+          <h2 className="text-xl font-bold text-[var(--text-primary)]">
+            Majburiy Parolni Almashtirish
+          </h2>
+          <p className="text-xs text-[var(--text-muted)]">
+            Xavfsizlik qoidasiga ko&apos;ra, dastlabki parolni kuchli shaxsiy parolga almashtirmasdan boshqaruv paneli ochilmaydi.
+          </p>
+        </div>
+
+        {passwordChangeError && (
+          <div className="p-3.5 rounded-xl bg-[var(--state-danger-bg)] border border-[var(--state-danger)]/40 text-[var(--state-danger)] text-xs flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+            <span>{passwordChangeError}</span>
           </div>
         )}
+
+        <form onSubmit={handleChangePassword} className="space-y-4">
+          <div>
+            <label htmlFor="rot-current" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+              Joriy (dastlabki) parol
+            </label>
+            <input
+              id="rot-current"
+              type="password"
+              autoComplete="current-password"
+              value={currentPasswordInput}
+              onChange={(e) => setCurrentPasswordInput(e.target.value)}
+              className="w-full min-h-[44px] px-3.5 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)]"
+              required
+            />
+          </div>
+
+          <div>
+            <label htmlFor="rot-new" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+              Yangi kuchli parol (kamida 10 belgi, katta/kichik harf va raqam)
+            </label>
+            <input
+              id="rot-new"
+              type="password"
+              autoComplete="new-password"
+              value={newPasswordInput}
+              onChange={(e) => setNewPasswordInput(e.target.value)}
+              className="w-full min-h-[44px] px-3.5 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)]"
+              required
+            />
+          </div>
+
+          <div>
+            <label htmlFor="rot-confirm" className="text-xs text-[var(--text-muted)] block mb-1.5 font-medium">
+              Yangi parolni tasdiqlang
+            </label>
+            <input
+              id="rot-confirm"
+              type="password"
+              autoComplete="new-password"
+              value={confirmNewPasswordInput}
+              onChange={(e) => setConfirmNewPasswordInput(e.target.value)}
+              className="w-full min-h-[44px] px-3.5 py-2.5 bg-[var(--bg-surface-muted)] border border-[var(--border-default)] rounded-xl text-sm text-[var(--text-primary)]"
+              required
+            />
+          </div>
+
+          <div className="flex items-center gap-2.5 pt-2">
+            <button
+              type="submit"
+              disabled={passwordChangeSubmitting}
+              className="flex-1 min-h-[46px] py-3 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-sm hover:opacity-92 disabled:opacity-50"
+            >
+              {passwordChangeSubmitting ? 'Yangilanmoqda...' : 'Parolni saqlash va davom etish'}
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="min-h-[46px] px-4 rounded-xl bg-[var(--state-danger-bg)] text-[var(--state-danger)] border border-[var(--state-danger)]/30 text-xs font-semibold"
+            >
+              Chiqish
+            </button>
+          </div>
+        </form>
       </div>
     );
   }
@@ -598,6 +1190,14 @@ export const AdminView: React.FC = () => {
   // ==========================================
   // VIEW: VERIFIED ADMIN DASHBOARD
   // ==========================================
+
+  const diagnosticsLoaded = Boolean(serverDiagnostics || clientFirestoreStatus);
+  const isServerFirestoreReady = Boolean(
+    serverDiagnostics?.services.firestoreRead?.ok && serverDiagnostics?.services.firestoreWrite?.ok
+  );
+  const isClientFirestoreReady = Boolean(clientFirestoreStatus?.connected);
+  const isFirestoreConnected = isServerFirestoreReady || isClientFirestoreReady;
+  const firestoreBlocked = diagnosticsLoaded && !isFirestoreConnected;
 
   const totalWithAudio = surahs.filter((s) => Boolean(s.audioUrl)).length;
   const totalVerifiedSync = surahs.filter((s) => s.timestampsVerified).length;
@@ -687,6 +1287,78 @@ export const AdminView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* UNMISTAKABLE FIRESTORE DISCONNECTED BANNER (NEVER CLAIM SAVED TO LOCALSTORAGE) */}
+      {firestoreBlocked && (
+        <div className="p-4 rounded-2xl bg-[var(--state-danger-bg)] border-2 border-[var(--state-danger)]/60 text-[var(--state-danger)] space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-extrabold text-sm">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <span>FIRESTORE ULANMAGAN — MA&apos;LUMOT SAQLASH BLOKLANDI</span>
+            </div>
+            <button
+              type="button"
+              onClick={handleRefreshDiagnostics}
+              disabled={isRunningDiagnostics}
+              className="px-3 py-1.5 rounded-xl bg-[var(--state-danger)] text-white text-xs font-bold flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRunningDiagnostics ? 'animate-spin' : ''}`} />
+              <span>Ulanishni qayta tekshirish</span>
+            </button>
+          </div>
+          <p className="text-xs leading-relaxed">
+            {serverDiagnostics?.services.firestoreWrite?.detail ||
+              serverDiagnostics?.services.firestoreRead?.detail ||
+              clientFirestoreStatus?.message ||
+              "Firebase Firestore ma'lumotlar bazasiga yozish tasdiqlanmadi."}
+          </p>
+          <p className="text-[11px] font-semibold">
+            Muhim: brauzer <span className="font-mono">localStorage</span> hech qachon doimiy ma&apos;lumotlar bazasi hisoblanmaydi. Firestore API va IAM (<span className="font-mono">roles/datastore.user</span>) faollashmaguncha sura/oyat saqlash tugmalari bloklangan.
+          </p>
+        </div>
+      )}
+
+      {/* UNSAVED PENDING FIRESTORE WRITES RETRY QUEUE */}
+      {pendingWrites.length > 0 && (
+        <div className="p-4 rounded-2xl bg-[var(--state-warning-bg)] border border-[var(--state-warning)]/40 text-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-bold text-[var(--state-warning)]">
+              <RotateCcw className="w-4 h-4 shrink-0" />
+              <span>
+                Firestore&apos;ga yozilmagan {pendingWrites.length} ta kutilayotgan o&apos;zgarish mavjud (SAQLANMAGAN)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleRetryPendingWrites}
+              disabled={isRetryingPending || firestoreBlocked}
+              className="px-3.5 py-1.5 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-xs disabled:opacity-50"
+            >
+              {isRetryingPending ? 'Qayta urinilmoqda...' : 'Barchasini qayta urinish (Retry)'}
+            </button>
+          </div>
+          <div className="space-y-1.5">
+            {pendingWrites.map((item) => (
+              <div
+                key={item.key}
+                className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold text-[var(--text-primary)] truncate">{item.label}</p>
+                  <p className="text-[11px] text-[var(--state-danger)] truncate">{item.error}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingWrites(discardPendingWrite(item.key))}
+                  className="text-[11px] text-[var(--text-muted)] hover:text-[var(--state-danger)] shrink-0 px-2 py-1"
+                >
+                  Olib tashlash
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Global Feedback Banner */}
       {feedbackMessage && (
@@ -1111,10 +1783,12 @@ export const AdminView: React.FC = () => {
                     <button
                       type="button"
                       onClick={handleSaveSurah}
-                      className="flex-1 min-h-[40px] py-2 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-xs flex items-center justify-center gap-1.5 hover:opacity-92 transition-opacity"
+                      disabled={firestoreBlocked}
+                      title={firestoreBlocked ? "Firestore ulanmaguncha saqlash bloklangan" : undefined}
+                      className="flex-1 min-h-[40px] py-2 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-xs flex items-center justify-center gap-1.5 hover:opacity-92 transition-opacity disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <Save className="w-4 h-4" />
-                      <span>Firestore&apos;ga saqlash</span>
+                      <span>{firestoreBlocked ? 'Firestore ulanmagan' : "Firestore'ga saqlash"}</span>
                     </button>
 
                     <button
@@ -1295,17 +1969,19 @@ export const AdminView: React.FC = () => {
               <button
                 type="button"
                 onClick={handleSaveAyahTimestamps}
-                className="min-h-[40px] px-5 py-2 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-xs flex items-center gap-2 hover:opacity-92"
+                disabled={firestoreBlocked}
+                title={firestoreBlocked ? "Firestore ulanmaguncha saqlash bloklangan" : undefined}
+                className="min-h-[40px] px-5 py-2 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-xs flex items-center gap-2 hover:opacity-92 disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <Save className="w-4 h-4" />
-                <span>Firestore&apos;ga saqlash</span>
+                <span>{firestoreBlocked ? 'Firestore ulanmagan' : "Firestore'ga saqlash"}</span>
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* TAB 3: AUTOMATIC CLOUD RUN / FIREBASE DIAGNOSTICS & BACKUP */}
+      {/* TAB 3: 12-POINT LIVE FIREBASE DIAGNOSTICS, PASSWORD SECURITY & SERVER BACKUP/SNAPSHOT RESTORE */}
       {activeTab === 'firebase_backup' && (
         <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
           
@@ -1315,10 +1991,10 @@ export const AdminView: React.FC = () => {
                 <Server className="w-5 h-5 text-[var(--text-accent)]" />
                 <div>
                   <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                    Avtomatik Firebase &amp; Cloud Run Diagnostikasi
+                    12-Bandlik Jonli Firebase &amp; Cloud Run Diagnostikasi
                   </h3>
                   <p className="text-[11px] text-[var(--text-muted)]">
-                    Qo&apos;lda kalit kiritish talab qilinmaydi — ADC va IAM holati jonli kuzatiladi
+                    Haqiqiy Firestore o&apos;qish/yozish sinovlari, ADC, IAM va zaxira holati
                   </p>
                 </div>
               </div>
@@ -1334,10 +2010,11 @@ export const AdminView: React.FC = () => {
               </button>
             </div>
 
-            {/* Key Infrastructure Status Matrix */}
+            {/* 12-Point Real Infrastructure Diagnostic Matrix */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              {/* 1. Project ID */}
               <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
-                <span className="text-[11px] text-[var(--text-muted)] block">Firebase Loyiha (Project ID)</span>
+                <span className="text-[11px] text-[var(--text-muted)] block">1. Firebase Project ID</span>
                 <p className="font-mono font-bold text-[var(--text-primary)]">
                   {serverDiagnostics?.project.projectId || clientFirestoreStatus?.projectId || 'Aniqlanmagan'}
                 </p>
@@ -1346,89 +2023,123 @@ export const AdminView: React.FC = () => {
                 </p>
               </div>
 
+              {/* 2. Web App Config */}
               <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
-                <span className="text-[11px] text-[var(--text-muted)] block">Konfiguratsiya Manbasi</span>
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-[var(--text-muted)]">2. Web App Konfiguratsiyasi</span>
+                  <span className={`text-[11px] font-bold ${serverDiagnostics?.project.webAppConfigured ? 'text-[var(--state-success)]' : 'text-[var(--state-danger)]'}`}>
+                    {serverDiagnostics?.project.webAppConfigured ? 'Faol' : 'Aniqlanmadi'}
+                  </span>
+                </div>
                 <p className="font-bold text-[var(--text-accent)]">
                   {CONFIG_SOURCE_LABELS[serverDiagnostics?.project.configSource || activeConfigSource]}
                 </p>
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  Oxirgi muvaffaqiyatli tekshiruv:{' '}
-                  <span className="font-mono">
-                    {serverDiagnostics?.lastSuccessfulCheckAt || lastDiagnosticRunAt
-                      ? new Date(
-                          serverDiagnostics?.lastSuccessfulCheckAt || lastDiagnosticRunAt || ''
-                        ).toLocaleTimeString()
-                      : 'Hali tasdiqlanmagan'}
+              </div>
+
+              {/* 3. Admin SDK */}
+              <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-[var(--text-muted)]">3. Firebase Admin SDK</span>
+                  <span className={`text-[11px] font-bold ${serverDiagnostics?.services.firebaseAdminSdk.ok ? 'text-[var(--state-success)]' : 'text-[var(--state-danger)]'}`}>
+                    {serverDiagnostics?.services.firebaseAdminSdk.ok ? 'Tayyor' : 'Ulanmagan'}
                   </span>
+                </div>
+                <p className="text-[11px] text-[var(--text-primary)] leading-relaxed break-words">
+                  {serverDiagnostics?.services.firebaseAdminSdk.detail || 'Tekshirilmoqda...'}
                 </p>
               </div>
 
+              {/* 8. Cloud Run ADC */}
               <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-[var(--text-muted)]">Cloud Run Runtime Identity (ADC)</span>
-                  <span
-                    className={`text-[11px] font-bold ${
-                      serverDiagnostics?.runtime.adcAvailable
-                        ? 'text-[var(--state-success)]'
-                        : 'text-[var(--state-warning)]'
-                    }`}
-                  >
+                  <span className="text-[11px] text-[var(--text-muted)]">8. Cloud Run ADC</span>
+                  <span className={`text-[11px] font-bold ${serverDiagnostics?.runtime.adcAvailable ? 'text-[var(--state-success)]' : 'text-[var(--state-warning)]'}`}>
                     {serverDiagnostics?.runtime.adcAvailable ? 'Faol' : 'Fallback'}
                   </span>
                 </div>
-                <p className="text-[11px] text-[var(--text-primary)] leading-relaxed">
-                  {serverDiagnostics?.runtime.adcDetail || 'Server diagnostikasi yuklanmoqda...'}
+                <p className="text-[11px] text-[var(--text-primary)] leading-relaxed break-words">
+                  {serverDiagnostics?.runtime.adcDetail || 'Tekshirilmoqda...'}
                 </p>
               </div>
 
+              {/* 9. Runtime Service Account Status */}
+              <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
+                <span className="text-[11px] text-[var(--text-muted)] block">9. Runtime Service Account Holati</span>
+                <p className="text-[11px] text-[var(--text-primary)] leading-relaxed break-words">
+                  {serverDiagnostics?.runtime.serviceAccountStatus || 'Tekshirilmoqda...'}
+                </p>
+              </div>
+
+              {/* 10. Persistence Backend */}
               <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-[var(--text-muted)]">Sessiya &amp; Bekor Qilish (Revocation)</span>
-                  <span
-                    className={`text-[11px] font-bold ${
-                      serverDiagnostics?.sessionPersistence.restartSafe
-                        ? 'text-[var(--state-success)]'
-                        : 'text-[var(--state-warning)]'
-                    }`}
-                  >
+                  <span className="text-[11px] text-[var(--text-muted)]">10. Persistence Backend</span>
+                  <span className={`text-[11px] font-bold ${serverDiagnostics?.sessionPersistence.restartSafe ? 'text-[var(--state-success)]' : 'text-[var(--state-danger)]'}`}>
                     {serverDiagnostics?.sessionPersistence.mode || 'Tekshirilmoqda'}
                   </span>
                 </div>
-                <p className="text-[11px] text-[var(--text-primary)] leading-relaxed">
-                  {serverDiagnostics?.sessionPersistence.detail || 'Sessiya saqlash mexanizmi tekshirilmoqda...'}
+                <p className="text-[11px] text-[var(--text-primary)] leading-relaxed break-words">
+                  {serverDiagnostics?.sessionPersistence.detail || 'Tekshirilmoqda...'}
+                </p>
+              </div>
+
+              {/* 11. Last Backup */}
+              <div className="p-3.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1 sm:col-span-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-[var(--text-muted)]">11. Oxirgi Server Zaxirasi (Last Backup)</span>
+                  <span className="text-[11px] font-mono text-[var(--text-accent)]">
+                    {serverDiagnostics?.backupStatus?.lastBackupAt
+                      ? new Date(serverDiagnostics.backupStatus.lastBackupAt).toLocaleString()
+                      : 'Hali olinmagan'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {serverDiagnostics?.backupStatus?.lastBackupAt
+                    ? `Mas'ul: ${serverDiagnostics.backupStatus.lastBackupBy || 'admin'} · Audio ogohlantirishlar: ${serverDiagnostics.backupStatus.audioIntegrityWarnings}`
+                    : "O'ng paneldagi zaxira tugmasi orqali birinchi to'liq server nusxasini oling."}
                 </p>
               </div>
             </div>
 
-            {/* Service Connectivity Checks */}
+            {/* Live Service Connectivity Probes (Items 4, 5, 6, 7) */}
             <div className="space-y-2 text-xs">
               <h4 className="text-xs font-bold text-[var(--text-primary)]">
-                Firebase Xizmatlari Holati
+                Haqiqiy Jonli Xizmat Tekshiruvlari (4–7)
               </h4>
               {[
                 {
-                  name: 'Firebase Authentication',
+                  name: '4. Firestore Read Test (system/healthcheck)',
+                  ok: Boolean(serverDiagnostics?.services.firestoreRead?.ok),
+                  detail:
+                    serverDiagnostics?.services.firestoreRead
+                      ? `${serverDiagnostics.services.firestoreRead.detail}${
+                          serverDiagnostics.services.firestoreRead.latencyMs != null
+                            ? ` (${serverDiagnostics.services.firestoreRead.latencyMs}ms)`
+                            : ''
+                        }`
+                      : 'Tekshirilmoqda...',
+                },
+                {
+                  name: '5. Firestore Write -> Read-Back -> Delete Test',
+                  ok: Boolean(serverDiagnostics?.services.firestoreWrite?.ok),
+                  detail:
+                    serverDiagnostics?.services.firestoreWrite
+                      ? `${serverDiagnostics.services.firestoreWrite.detail}${
+                          serverDiagnostics.services.firestoreWrite.latencyMs != null
+                            ? ` (${serverDiagnostics.services.firestoreWrite.latencyMs}ms)`
+                            : ''
+                        }`
+                      : 'Tekshirilmoqda...',
+                },
+                {
+                  name: '6. Firebase Authentication',
                   ok: Boolean(serverDiagnostics?.services.firebaseAuth.ok),
                   detail:
                     serverDiagnostics?.services.firebaseAuth.detail ||
-                    'Google Identity ID token tekshiruvi faol.',
+                    'Firebase Auth holati tekshirilmoqda...',
                 },
                 {
-                  name: 'Firestore (Server Admin + Client Probe)',
-                  ok: Boolean(
-                    serverDiagnostics?.services.firestore.ok || clientFirestoreStatus?.connected
-                  ),
-                  detail: clientFirestoreStatus?.connected
-                    ? `${clientFirestoreStatus.message}${
-                        serverDiagnostics ? ` · Server: ${serverDiagnostics.services.firestore.detail}` : ''
-                      }`
-                    : serverDiagnostics?.services.firestore.detail ||
-                      clientFirestoreStatus?.message ||
-                      activeConfigError ||
-                      'Firestore ulanishi tekshirilmoqda...',
-                },
-                {
-                  name: 'Firebase Storage',
+                  name: '7. Firebase Storage',
                   ok: Boolean(
                     serverDiagnostics?.services.storage.ok && clientStorageStatus?.connected
                   ),
@@ -1445,7 +2156,7 @@ export const AdminView: React.FC = () => {
                   {svc.ok ? (
                     <CheckCircle2 className="w-4 h-4 text-[var(--state-success)] mt-0.5 shrink-0" />
                   ) : (
-                    <AlertCircle className="w-4 h-4 text-[var(--state-warning)] mt-0.5 shrink-0" />
+                    <AlertCircle className="w-4 h-4 text-[var(--state-danger)] mt-0.5 shrink-0" />
                   )}
                   <div className="min-w-0">
                     <span className="font-semibold text-[var(--text-primary)] block">{svc.name}</span>
@@ -1455,6 +2166,40 @@ export const AdminView: React.FC = () => {
                   </div>
                 </div>
               ))}
+            </div>
+
+            {/* 12. Last Persistence Errors */}
+            <div className="space-y-2 text-xs">
+              <h4 className="text-xs font-bold text-[var(--text-primary)]">
+                12. Oxirgi Saqlash Xatoliklari (Persistence Errors)
+              </h4>
+              {serverDiagnostics?.recentPersistenceErrors && serverDiagnostics.recentPersistenceErrors.length > 0 ? (
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {serverDiagnostics.recentPersistenceErrors.map((errItem, idx) => (
+                    <div
+                      key={`${errItem.timestamp}-${idx}`}
+                      className="p-2.5 rounded-xl bg-[var(--state-danger-bg)] border border-[var(--state-danger)]/30 text-[11px] text-[var(--state-danger)]"
+                    >
+                      <div className="flex items-center justify-between font-mono text-[10px]">
+                        <span>{errItem.operation.toUpperCase()} · {errItem.path}</span>
+                        <span>{new Date(errItem.timestamp).toLocaleTimeString()}</span>
+                      </div>
+                      <p className="mt-0.5 break-words">{errItem.message}</p>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="p-3 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
+                  Server saqlash xatoliklari qayd etilmagan. Oxirgi muvaffaqiyatli tekshiruv:{' '}
+                  <span className="font-mono">
+                    {serverDiagnostics?.lastSuccessfulCheckAt || lastDiagnosticRunAt
+                      ? new Date(
+                          serverDiagnostics?.lastSuccessfulCheckAt || lastDiagnosticRunAt || ''
+                        ).toLocaleTimeString()
+                      : 'Hali tasdiqlanmagan'}
+                  </span>
+                </p>
+              )}
             </div>
 
             {/* IAM Permission Diagnostics */}
@@ -1503,45 +2248,204 @@ export const AdminView: React.FC = () => {
             )}
           </div>
 
-          <div className="lg:col-span-2 surface-card rounded-2xl p-5 space-y-4">
-            <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] pb-3">
-              <Download className="w-5 h-5 text-[var(--text-accent)]" />
-              <div>
-                <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                  Zaxiralash va Tiklash (Disaster Recovery)
-                </h3>
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  Ma&apos;lumotlar yo&apos;qolishidan to&apos;liq himoya
+          {/* RIGHT COLUMN: SERVER BACKUP, AUDIO INTEGRITY, SNAPSHOT RESTORE & PASSWORD UPDATE */}
+          <div className="lg:col-span-2 space-y-6">
+            <div className="surface-card rounded-2xl p-5 space-y-4">
+              <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] pb-3">
+                <Download className="w-5 h-5 text-[var(--text-accent)]" />
+                <div>
+                  <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                    Server Zaxirasi va Snapshot Tiklash
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Tiklashdan oldin majburiy avtomatik pre-restore snapshot olinadi
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-4 text-xs">
+                <p className="text-[var(--text-muted)] leading-relaxed">
+                  Barcha suralar, oyat subkolleksiyalari, qorilar, namoz vaqti tahrirlari, ta&apos;lim darslari va audio havolalari sinxron tekshiruvi bilan eksport qilinadi.
                 </p>
+
+                <button
+                  type="button"
+                  onClick={handleDownloadBackup}
+                  disabled={isBackingUp}
+                  className="w-full min-h-[42px] py-2.5 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold flex items-center justify-center gap-2 hover:opacity-92 transition-opacity disabled:opacity-50"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {isBackingUp ? 'Zaxira tayyorlanmoqda...' : "Server To'liq Zaxirasini Yuklab Olish (JSON)"}
+                  </span>
+                </button>
+
+                {lastBackupAudioAudit && (
+                  <div className="p-3 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] space-y-1">
+                    <p className="font-semibold text-[var(--text-primary)]">
+                      Audio-Storage Integratsiya Tekshiruvi:{' '}
+                      <span className={lastBackupAudioAudit.warningsCount === 0 ? 'text-[var(--state-success)]' : 'text-[var(--state-warning)]'}>
+                        {lastBackupAudioAudit.warningsCount} ta ogohlantirish
+                      </span>
+                    </p>
+                    {lastBackupAudioAudit.issues.slice(0, 5).map((issue, idx) => (
+                      <p key={idx} className="text-[11px] text-[var(--text-muted)]">
+                        • Sura #{issue.surahId}: {issue.issue}
+                      </p>
+                    ))}
+                  </div>
+                )}
+
+                <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2.5">
+                  <label className="text-xs font-bold text-[var(--text-primary)] block">
+                    Tasdiqlangan Snapshot-First Tiklash (Restore):
+                  </label>
+                  <input
+                    type="file"
+                    accept=".json"
+                    onChange={handleSelectRestoreFile}
+                    className="w-full text-xs text-[var(--text-secondary)] file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-[var(--bg-surface-muted)] file:text-[var(--text-accent)] cursor-pointer"
+                  />
+
+                  {pendingRestorePayload && (
+                    <div className="p-3 rounded-xl bg-[var(--state-warning-bg)] border border-[var(--state-warning)]/40 space-y-2.5">
+                      <p className="font-semibold text-[var(--text-primary)]">
+                        Tanlangan fayl: <span className="font-mono">{pendingRestoreFileName}</span>
+                      </p>
+                      <label className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={confirmRestoreChecked}
+                          onChange={(e) => setConfirmRestoreChecked(e.target.checked)}
+                          className="mt-0.5 accent-[var(--accent-primary)]"
+                        />
+                        <span>
+                          Server avval joriy bazaning <strong>pre-restore snapshot</strong> nusxasini saqlashini va shundan keyingina hujjat ID&apos;larini saqlab tiklashini tasdiqlayman.
+                        </span>
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleExecuteServerRestore}
+                          disabled={!confirmRestoreChecked || isRestoring}
+                          className="flex-1 min-h-[38px] rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-xs disabled:opacity-45"
+                        >
+                          {isRestoring ? 'Tiklanmoqda...' : 'Snapshot olib tiklash'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingRestorePayload(null);
+                            setPendingRestoreFileName(null);
+                            setConfirmRestoreChecked(false);
+                          }}
+                          className="px-3 min-h-[38px] rounded-xl bg-[var(--bg-surface)] text-[var(--text-muted)] text-xs"
+                        >
+                          Bekor
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Snapshot History */}
+                <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <History className="w-3.5 h-3.5 text-[var(--text-accent)]" />
+                      <span>Pre-Restore Snapshotlar ({snapshots.length})</span>
+                    </span>
+                  </div>
+                  {snapshots.length > 0 ? (
+                    <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                      {snapshots.map((snap) => (
+                        <div
+                          key={snap.id}
+                          className="p-2.5 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-subtle)] text-[11px]"
+                        >
+                          <div className="flex items-center justify-between font-mono">
+                            <span className="font-bold text-[var(--text-primary)]">{snap.id}</span>
+                            <span className="text-[var(--text-muted)]">
+                              {new Date(snap.createdAt).toLocaleString()}
+                            </span>
+                          </div>
+                          <p className="text-[var(--text-muted)] mt-0.5">
+                            Mas&apos;ul: {snap.createdBy} · Suralar: {snap.counts?.surahs ?? 0}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Hali restore snapshot yaratilmagan.
+                    </p>
+                  )}
+                </div>
               </div>
             </div>
 
-            <div className="space-y-4 text-xs">
-              <p className="text-[var(--text-muted)] leading-relaxed">
-                Tizimdagi barcha 114 sura, oyat matnlari, sinxron vaqtlar va sozlamalarni JSON formatida zaxira nusxa qilib yuklab olishingiz mumkin.
-              </p>
+            {/* Optional Voluntary Password Update Card */}
+            {adminIdentity.authMethod === 'password' && (
+              <div className="surface-card rounded-2xl p-5 space-y-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 font-bold text-[var(--text-primary)]">
+                    <KeyRound className="w-4 h-4 text-[var(--text-accent)]" />
+                    <span>Admin Parolini Yangilash</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChangePasswordBox(!showChangePasswordBox);
+                      setPasswordChangeError(null);
+                    }}
+                    className="text-[11px] font-semibold text-[var(--text-accent)] hover:underline"
+                  >
+                    {showChangePasswordBox ? 'Yopish' : "O'zgartirish"}
+                  </button>
+                </div>
 
-              <button
-                type="button"
-                onClick={handleDownloadBackup}
-                className="w-full min-h-[42px] py-2.5 rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold flex items-center justify-center gap-2 hover:opacity-92 transition-opacity"
-              >
-                <Download className="w-4 h-4" />
-                <span>To&apos;liq Zaxira Faylini Yuklab Olish (JSON)</span>
-              </button>
-
-              <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
-                <label className="text-xs font-bold text-[var(--text-primary)] block">
-                  Avvalgi zaxira nusxasini tiklash (Import):
-                </label>
-                <input
-                  type="file"
-                  accept=".json"
-                  onChange={handleImportBackup}
-                  className="w-full text-xs text-[var(--text-secondary)] file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-[var(--bg-surface-muted)] file:text-[var(--text-accent)] cursor-pointer"
-                />
+                {showChangePasswordBox && (
+                  <form onSubmit={handleChangePassword} className="space-y-2.5 pt-2 border-t border-[var(--border-subtle)]">
+                    {passwordChangeError && (
+                      <p className="p-2.5 rounded-lg bg-[var(--state-danger-bg)] text-[var(--state-danger)] text-[11px]">
+                        {passwordChangeError}
+                      </p>
+                    )}
+                    <input
+                      type="password"
+                      placeholder="Joriy parol"
+                      value={currentPasswordInput}
+                      onChange={(e) => setCurrentPasswordInput(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs"
+                      required
+                    />
+                    <input
+                      type="password"
+                      placeholder="Yangi kuchli parol (10+ belgi, katta/kichik harf, raqam)"
+                      value={newPasswordInput}
+                      onChange={(e) => setNewPasswordInput(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs"
+                      required
+                    />
+                    <input
+                      type="password"
+                      placeholder="Yangi parolni tasdiqlang"
+                      value={confirmNewPasswordInput}
+                      onChange={(e) => setConfirmNewPasswordInput(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface-muted)] border border-[var(--border-default)] text-xs"
+                      required
+                    />
+                    <button
+                      type="submit"
+                      disabled={passwordChangeSubmitting}
+                      className="w-full min-h-[38px] rounded-xl bg-[var(--accent-primary)] text-[var(--text-on-accent)] font-bold text-xs disabled:opacity-50"
+                    >
+                      {passwordChangeSubmitting ? 'Saqlanmoqda...' : 'Parolni yangilash'}
+                    </button>
+                  </form>
+                )}
               </div>
-            </div>
+            )}
           </div>
         </div>
       )}

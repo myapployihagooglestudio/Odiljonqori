@@ -144,6 +144,15 @@ export function createCmsRouter(deps: CmsRouterDeps): express.Router {
       return;
     }
 
+    if (verified.session.passwordChangeRequired) {
+      res.status(428).json({
+        ok: false,
+        code: 'PASSWORD_ROTATION_REQUIRED',
+        error: "Dastlabki parolni almashtirmasdan CMS va zaxira amallarini bajarib bo'lmaydi.",
+      });
+      return;
+    }
+
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
       const csrf = verifyCsrfProtection(req, {
         trustProxyHops: deps.trustedProxy.trustProxyHops,
@@ -677,9 +686,375 @@ export function createCmsRouter(deps: CmsRouterDeps): express.Router {
         },
       });
     } catch (err: any) {
+      deps.sessionManager.recordPersistenceError(
+        'read',
+        'analytics',
+        err?.message || 'Analytics query failed'
+      );
       res.status(500).json({
         ok: false,
         error: `Statistikani olishda xatolik: ${err?.message || 'unknown'}`,
+      });
+    }
+  });
+
+  // =========================================================================
+  // 6. ADMIN-ONLY SERVER BACKUP, AUDIO-STORAGE AUDIT & SNAPSHOT-FIRST RESTORE
+  // =========================================================================
+  const collectFullExportPayload = async () => {
+    const dbAdmin = getFirestoreIfWritable();
+    const mode = deps.sessionManager.getBackend().mode;
+    const audioIntegrityIssues: Array<{ surahId: string; issue: string }> = [];
+
+    const inspectSurahAudio = (id: string, data: any) => {
+      const hasUrl = Boolean(data?.audioUrl);
+      const hasPath = Boolean(data?.audioStoragePath);
+      if (hasUrl && !hasPath) {
+        audioIntegrityIssues.push({
+          surahId: id,
+          issue: "audioUrl mavjud, ammo audioStoragePath yo'q (Storage sinxronligini tekshiring).",
+        });
+      }
+      if (!hasUrl && hasPath) {
+        audioIntegrityIssues.push({
+          surahId: id,
+          issue: "audioStoragePath ko'rsatilgan, ammo download audioUrl bo'sh.",
+        });
+      }
+      if (hasUrl && (!data?.audioDurationSeconds || data.audioDurationSeconds <= 0)) {
+        audioIntegrityIssues.push({
+          surahId: id,
+          issue: 'Audio davomiyligi (audioDurationSeconds) qayd etilmagan.',
+        });
+      }
+    };
+
+    if (dbAdmin) {
+      const [surahsSnap, qarisSnap, overridesSnap, eduSnap, logsSnap] = await Promise.all([
+        dbAdmin.collection('surahs').get(),
+        dbAdmin.collection('qaris').get(),
+        dbAdmin.collection('prayer_times_overrides').get(),
+        dbAdmin.collection('education_content').get(),
+        dbAdmin.collection('admin_logs').orderBy('timestamp', 'desc').limit(200).get().catch(() => null),
+      ]);
+
+      const surahs: Record<string, any> = {};
+      const ayahsBySurah: Record<string, Record<string, any>> = {};
+      for (const docSnap of surahsSnap.docs) {
+        const data = docSnap.data();
+        surahs[docSnap.id] = data;
+        inspectSurahAudio(docSnap.id, data);
+        const ayahSnap = await docSnap.ref.collection('ayahs').get();
+        if (!ayahSnap.empty) {
+          ayahsBySurah[docSnap.id] = {};
+          ayahSnap.docs.forEach((a) => {
+            ayahsBySurah[docSnap.id][a.id] = a.data();
+          });
+        }
+      }
+
+      const qaris: Record<string, any> = {};
+      qarisSnap.docs.forEach((d) => {
+        qaris[d.id] = d.data();
+      });
+
+      const prayer_times_overrides: Record<string, any> = {};
+      overridesSnap.docs.forEach((d) => {
+        prayer_times_overrides[d.id] = d.data();
+      });
+
+      const education_content: Record<string, any> = {};
+      eduSnap.docs.forEach((d) => {
+        education_content[d.id] = d.data();
+      });
+
+      const admin_logs: Record<string, any> = {};
+      logsSnap?.docs.forEach((d) => {
+        admin_logs[d.id] = d.data();
+      });
+
+      const counts = {
+        surahs: Object.keys(surahs).length,
+        ayahSubcollections: Object.keys(ayahsBySurah).length,
+        qaris: Object.keys(qaris).length,
+        prayer_times_overrides: Object.keys(prayer_times_overrides).length,
+        education_content: Object.keys(education_content).length,
+        admin_logs: Object.keys(admin_logs).length,
+      };
+
+      return {
+        mode,
+        counts,
+        audioIntegrityIssues,
+        collections: {
+          surahs,
+          ayahsBySurah,
+          qaris,
+          prayer_times_overrides,
+          education_content,
+          admin_logs,
+        },
+      };
+    }
+
+    const local = readLocalCmsState();
+    const qaris: Record<string, any> = {};
+    local.qaris.forEach((q) => {
+      qaris[q.id] = q;
+    });
+    const education_content: Record<string, any> = {};
+    local.education.forEach((l) => {
+      education_content[l.id] = l;
+    });
+    const counts = {
+      surahs: 0,
+      ayahSubcollections: 0,
+      qaris: Object.keys(qaris).length,
+      prayer_times_overrides: Object.keys(local.prayerOverrides).length,
+      education_content: Object.keys(education_content).length,
+      admin_logs: 0,
+    };
+
+    return {
+      mode,
+      counts,
+      audioIntegrityIssues,
+      collections: {
+        surahs: {},
+        ayahsBySurah: {},
+        qaris,
+        prayer_times_overrides: local.prayerOverrides,
+        education_content,
+        admin_logs: {},
+      },
+    };
+  };
+
+  router.get('/cms/backup', requireVerifiedAdmin, async (req: Request, res: Response) => {
+    try {
+      const actor = (req as any).adminActor;
+      const actorLabel = actor?.username || actor?.email || actor?.uid || 'admin';
+      const exported = await collectFullExportPayload();
+      const exportedAt = new Date().toISOString();
+
+      await deps.sessionManager.getBackend().saveBackupMetadata({
+        lastBackupAt: exportedAt,
+        lastBackupBy: actorLabel,
+        persistenceMode: exported.mode,
+        collectionsSummary: exported.counts,
+        audioIntegrityWarnings: exported.audioIntegrityIssues.length,
+      });
+
+      const dbAdmin = getFirestoreIfWritable();
+      if (dbAdmin) {
+        await dbAdmin
+          .collection('admin_logs')
+          .add({
+            action: 'BACKUP_EXPORT',
+            details: `Server zaxirasi olindi: ${JSON.stringify(exported.counts)}`,
+            actor: actorLabel,
+            timestamp: Date.now(),
+          })
+          .catch(() => {});
+      }
+
+      res.status(200).json({
+        ok: true,
+        schemaVersion: '2.0',
+        exportedAt,
+        exportedBy: actorLabel,
+        persistenceMode: exported.mode,
+        counts: exported.counts,
+        audioIntegrity: {
+          checked: true,
+          warningsCount: exported.audioIntegrityIssues.length,
+          issues: exported.audioIntegrityIssues,
+        },
+        collections: exported.collections,
+      });
+    } catch (err: any) {
+      deps.sessionManager.recordPersistenceError(
+        'backup',
+        'system/backup',
+        err?.message || 'Backup export failed'
+      );
+      res.status(500).json({
+        ok: false,
+        error: `Zaxira nusxasini yaratishda xatolik: ${err?.message || 'unknown'}`,
+      });
+    }
+  });
+
+  router.get('/cms/snapshots', requireVerifiedAdmin, async (_req: Request, res: Response) => {
+    try {
+      const snapshots = await deps.sessionManager.getBackend().listSnapshots();
+      res.status(200).json({ ok: true, snapshots });
+    } catch (err: any) {
+      res.status(500).json({
+        ok: false,
+        error: `Snapshot ro'yxatini olishda xatolik: ${err?.message || 'unknown'}`,
+      });
+    }
+  });
+
+  router.post('/cms/restore', requireVerifiedAdmin, async (req: Request, res: Response) => {
+    const confirmRestore = req.body?.confirmRestore === true;
+    const backup = req.body?.backup;
+
+    if (!confirmRestore) {
+      res.status(400).json({
+        ok: false,
+        error: "Tiklash (restore) amali uchun aniq tasdiqlash (confirmRestore: true) talab qilinadi.",
+      });
+      return;
+    }
+
+    if (!backup || typeof backup !== 'object' || !backup.collections || typeof backup.collections !== 'object') {
+      res.status(400).json({
+        ok: false,
+        error: "Yaroqsiz zaxira fayli formati: 'collections' bo'limi topilmadi.",
+      });
+      return;
+    }
+
+    const actor = (req as any).adminActor;
+    const actorLabel = actor?.username || actor?.email || actor?.uid || 'admin';
+    const backend = deps.sessionManager.getBackend();
+    const dbAdmin = getFirestoreIfWritable();
+
+    if (!dbAdmin && deps.trustedProxy.isCloudRun) {
+      res.status(503).json({
+        ok: false,
+        error:
+          "Firestore Admin ulanmagan (roles/datastore.user yetishmaydi). Bulut bazasiga restore amali xavfsizlik sababli bloklandi.",
+      });
+      return;
+    }
+
+    // STEP 1: Mandatory Pre-Restore Snapshot BEFORE touching any live document!
+    const snapshotId = `pre_restore_${Date.now()}`;
+    try {
+      const currentState = await collectFullExportPayload();
+      await backend.saveSnapshot(snapshotId, currentState.collections, {
+        id: snapshotId,
+        createdAt: new Date().toISOString(),
+        createdBy: actorLabel,
+        reason: 'pre_restore_automatic_snapshot',
+        counts: currentState.counts,
+      });
+    } catch (snapErr: any) {
+      deps.sessionManager.recordPersistenceError(
+        'snapshot',
+        `system_snapshots/${snapshotId}`,
+        snapErr?.message || 'Pre-restore snapshot failed'
+      );
+      res.status(500).json({
+        ok: false,
+        error:
+          "Restore bekor qilindi: mavjud ma'lumotlarning pre-restore snapshot'i saqlanmadi, hech qanday ma'lumot o'zgartirilmadi.",
+      });
+      return;
+    }
+
+    // STEP 2: Apply validated restore preserving exact document IDs
+    const {
+      surahs = {},
+      ayahsBySurah = {},
+      qaris = {},
+      prayer_times_overrides = {},
+      education_content = {},
+    } = backup.collections;
+
+    const restoredCounts = {
+      surahs: 0,
+      ayahs: 0,
+      qaris: 0,
+      prayer_times_overrides: 0,
+      education_content: 0,
+    };
+
+    try {
+      if (dbAdmin) {
+        const writeEntries = async (colName: string, records: Record<string, any>) => {
+          let count = 0;
+          const entries = Object.entries(records || {});
+          for (const [docId, docData] of entries) {
+            if (!docId || typeof docData !== 'object' || !docData) continue;
+            await dbAdmin.collection(colName).doc(docId).set(docData, { merge: true });
+            count += 1;
+          }
+          return count;
+        };
+
+        restoredCounts.surahs = await writeEntries('surahs', surahs);
+        for (const [surahId, ayahsMap] of Object.entries(ayahsBySurah || {})) {
+          if (!surahId || typeof ayahsMap !== 'object' || !ayahsMap) continue;
+          for (const [ayahId, ayahData] of Object.entries(ayahsMap as Record<string, any>)) {
+            if (!ayahId || typeof ayahData !== 'object' || !ayahData) continue;
+            await dbAdmin
+              .collection('surahs')
+              .doc(surahId)
+              .collection('ayahs')
+              .doc(ayahId)
+              .set(ayahData, { merge: true });
+            restoredCounts.ayahs += 1;
+          }
+        }
+        restoredCounts.qaris = await writeEntries('qaris', qaris);
+        restoredCounts.prayer_times_overrides = await writeEntries(
+          'prayer_times_overrides',
+          prayer_times_overrides
+        );
+        restoredCounts.education_content = await writeEntries('education_content', education_content);
+
+        await dbAdmin
+          .collection('admin_logs')
+          .add({
+            action: 'BACKUP_RESTORE',
+            details: `Snapshot (${snapshotId}) yaratilib restore bajarildi: ${JSON.stringify(restoredCounts)}`,
+            actor: actorLabel,
+            timestamp: Date.now(),
+          })
+          .catch(() => {});
+      } else {
+        const local = readLocalCmsState();
+        const qariList = Object.values(qaris || {}).filter((q: any) => q && q.id);
+        if (qariList.length > 0) {
+          local.qaris = qariList as QariProfile[];
+          restoredCounts.qaris = qariList.length;
+        }
+        if (prayer_times_overrides && typeof prayer_times_overrides === 'object') {
+          local.prayerOverrides = {
+            ...local.prayerOverrides,
+            ...(prayer_times_overrides as Record<string, PrayerTimeOverride>),
+          };
+          restoredCounts.prayer_times_overrides = Object.keys(prayer_times_overrides).length;
+        }
+        const eduList = Object.values(education_content || {}).filter((l: any) => l && l.id);
+        if (eduList.length > 0) {
+          local.education = eduList as EducationLesson[];
+          restoredCounts.education_content = eduList.length;
+        }
+        writeLocalCmsState(local);
+      }
+
+      res.status(200).json({
+        ok: true,
+        snapshotId,
+        persistenceMode: backend.mode,
+        restoredCounts,
+        message: `Pre-restore snapshot (${snapshotId}) saqlandi va zaxira muvaffaqiyatli tiklandi.`,
+      });
+    } catch (err: any) {
+      deps.sessionManager.recordPersistenceError(
+        'restore',
+        'system/restore',
+        err?.message || 'Restore failed'
+      );
+      res.status(500).json({
+        ok: false,
+        snapshotId,
+        error: `Tiklash jarayonida xatolik yuz berdi (pre-restore snapshot: ${snapshotId}): ${err?.message || 'unknown'}`,
       });
     }
   });

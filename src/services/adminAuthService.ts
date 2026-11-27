@@ -15,8 +15,11 @@ import { auth, isFirebaseActive, syncServerFirebaseConfig } from './firebase';
 export interface VerifiedAdminIdentity {
   uid: string;
   email: string;
+  username?: string;
   displayName: string;
   role: 'admin';
+  authMethod?: 'google' | 'password';
+  passwordChangeRequired?: boolean;
   isActive: boolean;
   expiresAt: number;
   claimsApplied?: boolean;
@@ -28,6 +31,11 @@ export interface AdminAuthStatus {
   firebaseConfigured: boolean;
   configSource: 'adc-discovery' | 'applet-config' | 'environment' | 'none';
   ownerConfigured: boolean;
+  passwordAuthConfigured?: boolean;
+  envBootstrapAvailable?: boolean;
+  passwordRotationRequired?: boolean;
+  persistenceMode?: 'firestore' | 'local-dev-file' | 'cloud-fail-closed-memory';
+  restartSafe?: boolean;
   bootstrapRequired: boolean;
   bootstrapMethod: 'owner_email' | 'bootstrap_code' | 'locked';
   discoveryMessage?: string;
@@ -37,6 +45,8 @@ export interface AdminLoginResult {
   authenticated: boolean;
   bootstrapped?: boolean;
   bootstrapRequired?: boolean;
+  passwordSetupRequired?: boolean;
+  passwordChangeRequired?: boolean;
   admin?: VerifiedAdminIdentity;
   error?: string;
   message?: string;
@@ -65,6 +75,7 @@ export interface AdminServerDiagnostics {
     revision: string | null;
     adcAvailable: boolean;
     adcDetail: string;
+    serviceAccountStatus: string;
   };
   project: {
     projectId: string | null;
@@ -78,6 +89,14 @@ export interface AdminServerDiagnostics {
     firebaseAdminSdk: { ok: boolean; detail: string };
     firebaseAuth: { ok: boolean; detail: string };
     firestore: { ok: boolean; detail: string };
+    firestoreRead: { ok: boolean; latencyMs?: number; detail: string };
+    firestoreWrite: {
+      ok: boolean;
+      verifiedReadBack?: boolean;
+      cleanedUp?: boolean;
+      latencyMs?: number;
+      detail: string;
+    };
     storage: { ok: boolean; detail: string };
   };
   iamPermissions: IamPermissionDiagnosticItem[];
@@ -86,6 +105,18 @@ export interface AdminServerDiagnostics {
     restartSafe: boolean;
     detail: string;
   };
+  backupStatus?: {
+    lastBackupAt: string | null;
+    lastBackupBy: string | null;
+    collectionsSummary: Record<string, number> | null;
+    audioIntegrityWarnings: number;
+  };
+  recentPersistenceErrors?: Array<{
+    timestamp: string;
+    operation: string;
+    path: string;
+    message: string;
+  }>;
 }
 
 // In-memory CSRF token only (never written to localStorage or sessionStorage)
@@ -295,12 +326,16 @@ export async function signInAdminWithGoogle(): Promise<AdminLoginResult> {
 
     return {
       authenticated: true,
+      passwordChangeRequired: false,
       message: data.message || 'Tizimga muvaffaqiyatli kirdingiz.',
       admin: {
         uid: data.admin.uid,
         email: data.admin.email,
+        username: data.admin.username,
         displayName: data.admin.displayName,
         role: 'admin',
+        authMethod: 'google',
+        passwordChangeRequired: false,
         isActive: true,
         expiresAt: data.expiresAt,
         claimsApplied: data.claimsApplied,
@@ -311,6 +346,208 @@ export async function signInAdminWithGoogle(): Promise<AdminLoginResult> {
     return {
       authenticated: false,
       error: `Server bilan ulanishda xatolik: ${err?.message || 'Tarmoq xatosi'}`,
+    };
+  }
+}
+
+/**
+ * Authenticates the single administrator via server-side scrypt username/password verification.
+ * Never checks passwords in the browser and never writes tokens to localStorage.
+ */
+export async function loginAdminWithPassword(
+  username: string,
+  password: string
+): Promise<AdminLoginResult> {
+  try {
+    const resp = await fetch('/api/admin/login-password', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildCsrfHeaders(true),
+      body: JSON.stringify({ username: username.trim(), password }),
+    });
+
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data || data.authenticated !== true) {
+      return {
+        authenticated: false,
+        passwordSetupRequired: Boolean(data?.passwordSetupRequired),
+        error: data?.error || `Kirish rad etildi (HTTP ${resp.status}).`,
+      };
+    }
+
+    setCsrfToken(data.csrfToken);
+    const mustRotate = Boolean(data.passwordChangeRequired);
+    return {
+      authenticated: true,
+      passwordChangeRequired: mustRotate,
+      message: data.message || 'Tizimga muvaffaqiyatli kirdingiz.',
+      admin: {
+        uid: data.admin.uid,
+        email: data.admin.email,
+        username: data.admin.username,
+        displayName: data.admin.displayName,
+        role: 'admin',
+        authMethod: 'password',
+        passwordChangeRequired: mustRotate,
+        isActive: true,
+        expiresAt: data.expiresAt,
+      },
+    };
+  } catch (err: any) {
+    return {
+      authenticated: false,
+      error: `Server bilan ulanishda xatolik: ${err?.message || 'Tarmoq xatosi'}`,
+    };
+  }
+}
+
+/**
+ * One-time initial username/password admin setup (locked permanently after first claim).
+ */
+export async function bootstrapAdminPassword(
+  username: string,
+  password: string,
+  requireGoogleOwnerProof = false
+): Promise<AdminLoginResult> {
+  let idToken: string | undefined;
+  if (requireGoogleOwnerProof) {
+    const googleAuth = await acquireVerifiedGoogleIdToken();
+    if (!googleAuth.ok || !googleAuth.idToken) {
+      return { authenticated: false, error: googleAuth.error };
+    }
+    idToken = googleAuth.idToken;
+  }
+
+  try {
+    const resp = await fetch('/api/admin/bootstrap-password', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildCsrfHeaders(true),
+      body: JSON.stringify({ username: username.trim(), password, idToken }),
+    });
+
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data || data.authenticated !== true) {
+      return {
+        authenticated: false,
+        error: data?.error || `Parol hisobini sozlash rad etildi (HTTP ${resp.status}).`,
+      };
+    }
+
+    setCsrfToken(data.csrfToken);
+    return {
+      authenticated: true,
+      bootstrapped: true,
+      passwordChangeRequired: Boolean(data.passwordChangeRequired),
+      message: data.message,
+      admin: {
+        uid: data.admin.uid,
+        email: data.admin.email,
+        username: data.admin.username,
+        displayName: data.admin.displayName,
+        role: 'admin',
+        authMethod: 'password',
+        passwordChangeRequired: Boolean(data.passwordChangeRequired),
+        isActive: true,
+        expiresAt: data.expiresAt,
+      },
+    };
+  } catch (err: any) {
+    return {
+      authenticated: false,
+      error: `Server bilan ulanishda xatolik: ${err?.message || 'Tarmoq xatosi'}`,
+    };
+  }
+}
+
+/**
+ * Mandatory first-login password rotation or voluntary strong password update.
+ * Rotates session cookie and revokes all older sessions across restarts.
+ */
+export async function changeAdminPassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<AdminLoginResult> {
+  try {
+    const resp = await fetch('/api/admin/change-password', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildCsrfHeaders(true),
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data || data.success !== true) {
+      return {
+        authenticated: false,
+        error: data?.error || `Parolni almashtirish rad etildi (HTTP ${resp.status}).`,
+      };
+    }
+
+    setCsrfToken(data.csrfToken);
+    return {
+      authenticated: true,
+      passwordChangeRequired: false,
+      message: data.message || 'Parol muvaffaqiyatli yangilandi.',
+      admin: {
+        uid: data.admin.uid,
+        email: data.admin.email,
+        username: data.admin.username,
+        displayName: data.admin.displayName,
+        role: 'admin',
+        authMethod: 'password',
+        passwordChangeRequired: false,
+        isActive: true,
+        expiresAt: data.expiresAt,
+      },
+    };
+  } catch (err: any) {
+    return {
+      authenticated: false,
+      error: `Server bilan ulanishda xatolik: ${err?.message || 'Tarmoq xatosi'}`,
+    };
+  }
+}
+
+/**
+ * Recovers admin password using verified permanent Google Owner identity.
+ */
+export async function recoverAdminPasswordWithGoogle(
+  newPassword: string,
+  username?: string
+): Promise<{ success: boolean; username?: string; message?: string; error?: string }> {
+  const googleAuth = await acquireVerifiedGoogleIdToken();
+  if (!googleAuth.ok || !googleAuth.idToken) {
+    return { success: false, error: googleAuth.error };
+  }
+
+  try {
+    const resp = await fetch('/api/admin/recover-password', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildCsrfHeaders(true),
+      body: JSON.stringify({
+        idToken: googleAuth.idToken,
+        newPassword,
+        username: username?.trim() || undefined,
+      }),
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data || data.success !== true) {
+      return {
+        success: false,
+        error: data?.error || `Parolni tiklash rad etildi (HTTP ${resp.status}).`,
+      };
+    }
+    return {
+      success: true,
+      username: data.username,
+      message: data.message,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: `Server bilan aloqa xatoligi: ${err?.message || 'Tarmoq xatosi'}`,
     };
   }
 }
@@ -342,8 +579,11 @@ export async function verifyPermanentAdminSession(): Promise<AdminSessionCheckRe
       admin: {
         uid: data.admin.uid,
         email: data.admin.email,
+        username: data.admin.username,
         displayName: data.admin.displayName,
         role: 'admin',
+        authMethod: data.authMethod === 'password' ? 'password' : 'google',
+        passwordChangeRequired: Boolean(data.passwordChangeRequired),
         isActive: true,
         expiresAt: data.expiresAt,
       },

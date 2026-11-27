@@ -29,6 +29,41 @@ export interface PermanentAdminOwnerRecord {
   updatedAt: string;
 }
 
+export interface AdminPasswordCredential {
+  username: string;
+  passwordHash: string;
+  mustChangePassword: boolean;
+  ownerUid: string;
+  ownerEmail: string;
+  tokenVersion: number;
+  createdAt: string;
+  passwordUpdatedAt: string;
+  updatedAt: string;
+}
+
+export interface BackupMetadataRecord {
+  lastBackupAt: string;
+  lastBackupBy: string;
+  persistenceMode: string;
+  collectionsSummary: Record<string, number>;
+  audioIntegrityWarnings: number;
+}
+
+export interface PersistenceErrorRecord {
+  timestamp: string;
+  operation: string;
+  path: string;
+  message: string;
+}
+
+export interface SnapshotSummary {
+  id: string;
+  createdAt: string;
+  createdBy: string;
+  reason: string;
+  counts: Record<string, number>;
+}
+
 export interface StoredAdminSession {
   sid: string;
   secretHash: string;
@@ -36,6 +71,9 @@ export interface StoredAdminSession {
   uid: string;
   email: string;
   displayName: string;
+  username?: string;
+  authMethod?: 'google' | 'password';
+  passwordChangeRequired?: boolean;
   role: 'admin';
   tokenVersion: number;
   status: 'active' | 'revoked';
@@ -50,12 +88,20 @@ export interface AdminPersistenceBackend {
   readonly detail: string;
 
   getOwner(): Promise<PermanentAdminOwnerRecord | null>;
-  /**
-   * Atomically claims the single permanent owner ONLY if no owner exists yet.
-   * Returns `{ created: false }` if an owner already exists (prevents race/double bootstrap).
-   */
   claimOwnerOnce(owner: PermanentAdminOwnerRecord): Promise<{ created: boolean; existing?: PermanentAdminOwnerRecord }>;
   bumpOwnerTokenVersion(uid: string): Promise<number>;
+
+  getPasswordCredential(): Promise<AdminPasswordCredential | null>;
+  claimPasswordCredentialOnce(
+    cred: AdminPasswordCredential
+  ): Promise<{ created: boolean; existing?: AdminPasswordCredential }>;
+  savePasswordCredential(cred: AdminPasswordCredential): Promise<void>;
+
+  getBackupMetadata(): Promise<BackupMetadataRecord | null>;
+  saveBackupMetadata(meta: BackupMetadataRecord): Promise<void>;
+
+  saveSnapshot(id: string, payload: Record<string, unknown>, summary: SnapshotSummary): Promise<void>;
+  listSnapshots(): Promise<SnapshotSummary[]>;
 
   putSession(session: StoredAdminSession): Promise<void>;
   getSession(sid: string): Promise<StoredAdminSession | null>;
@@ -131,6 +177,71 @@ export class FirestoreAdminStore implements AdminPersistenceBackend {
     });
   }
 
+  async getPasswordCredential(): Promise<AdminPasswordCredential | null> {
+    const snap = await this.db.collection('system').doc('admin_credentials').get();
+    if (!snap.exists) return null;
+    const data = snap.data() as AdminPasswordCredential | undefined;
+    if (!data || !data.username || !data.passwordHash) return null;
+    return data;
+  }
+
+  async claimPasswordCredentialOnce(
+    cred: AdminPasswordCredential
+  ): Promise<{ created: boolean; existing?: AdminPasswordCredential }> {
+    const ref = this.db.collection('system').doc('admin_credentials');
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists) {
+        return { created: false, existing: snap.data() as AdminPasswordCredential };
+      }
+      tx.set(ref, cred);
+      return { created: true };
+    });
+  }
+
+  async savePasswordCredential(cred: AdminPasswordCredential): Promise<void> {
+    await this.db.collection('system').doc('admin_credentials').set(cred, { merge: true });
+  }
+
+  async getBackupMetadata(): Promise<BackupMetadataRecord | null> {
+    const snap = await this.db.collection('system').doc('backup_metadata').get();
+    if (!snap.exists) return null;
+    return snap.data() as BackupMetadataRecord;
+  }
+
+  async saveBackupMetadata(meta: BackupMetadataRecord): Promise<void> {
+    await this.db.collection('system').doc('backup_metadata').set(meta, { merge: true });
+  }
+
+  async saveSnapshot(
+    id: string,
+    payload: Record<string, unknown>,
+    summary: SnapshotSummary
+  ): Promise<void> {
+    await this.db.collection('system_snapshots').doc(id).set({
+      ...summary,
+      payload,
+    });
+  }
+
+  async listSnapshots(): Promise<SnapshotSummary[]> {
+    const snap = await this.db
+      .collection('system_snapshots')
+      .orderBy('createdAt', 'desc')
+      .limit(20)
+      .get();
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        createdAt: String(data.createdAt || ''),
+        createdBy: String(data.createdBy || ''),
+        reason: String(data.reason || ''),
+        counts: (data.counts as Record<string, number>) || {},
+      };
+    });
+  }
+
   async putSession(session: StoredAdminSession): Promise<void> {
     await this.db.collection('admin_sessions').doc(session.sid).set(session);
   }
@@ -180,6 +291,9 @@ export class FirestoreAdminStore implements AdminPersistenceBackend {
 
 interface LocalDevStoreSchema {
   owner: PermanentAdminOwnerRecord | null;
+  passwordCredential: AdminPasswordCredential | null;
+  backupMetadata: BackupMetadataRecord | null;
+  snapshots: Array<SnapshotSummary & { payload?: Record<string, unknown> }>;
   sessions: Record<string, StoredAdminSession>;
 }
 
@@ -203,16 +317,31 @@ export class LocalDevFileAdminStore implements AdminPersistenceBackend {
   private readState(): LocalDevStoreSchema {
     try {
       if (!fs.existsSync(this.filePath)) {
-        return { owner: null, sessions: {} };
+        return {
+          owner: null,
+          passwordCredential: null,
+          backupMetadata: null,
+          snapshots: [],
+          sessions: {},
+        };
       }
       const raw = fs.readFileSync(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as LocalDevStoreSchema;
+      const parsed = JSON.parse(raw) as Partial<LocalDevStoreSchema>;
       return {
         owner: parsed?.owner ?? null,
+        passwordCredential: parsed?.passwordCredential ?? null,
+        backupMetadata: parsed?.backupMetadata ?? null,
+        snapshots: Array.isArray(parsed?.snapshots) ? parsed.snapshots : [],
         sessions: parsed?.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
       };
     } catch {
-      return { owner: null, sessions: {} };
+      return {
+        owner: null,
+        passwordCredential: null,
+        backupMetadata: null,
+        snapshots: [],
+        sessions: {},
+      };
     }
   }
 
@@ -244,11 +373,68 @@ export class LocalDevFileAdminStore implements AdminPersistenceBackend {
 
   async bumpOwnerTokenVersion(uid: string): Promise<number> {
     const state = this.readState();
-    if (!state.owner || state.owner.uid !== uid) return 1;
-    state.owner.tokenVersion = (state.owner.tokenVersion || 1) + 1;
-    state.owner.updatedAt = new Date().toISOString();
+    let nextVersion = 2;
+    if (state.owner && state.owner.uid === uid) {
+      state.owner.tokenVersion = (state.owner.tokenVersion || 1) + 1;
+      state.owner.updatedAt = new Date().toISOString();
+      nextVersion = state.owner.tokenVersion;
+    }
+    if (state.passwordCredential && state.passwordCredential.ownerUid === uid) {
+      state.passwordCredential.tokenVersion = Math.max(
+        nextVersion,
+        (state.passwordCredential.tokenVersion || 1) + 1
+      );
+      state.passwordCredential.updatedAt = new Date().toISOString();
+      nextVersion = state.passwordCredential.tokenVersion;
+    }
     this.writeState(state);
-    return state.owner.tokenVersion;
+    return nextVersion;
+  }
+
+  async getPasswordCredential(): Promise<AdminPasswordCredential | null> {
+    return this.readState().passwordCredential;
+  }
+
+  async claimPasswordCredentialOnce(
+    cred: AdminPasswordCredential
+  ): Promise<{ created: boolean; existing?: AdminPasswordCredential }> {
+    const state = this.readState();
+    if (state.passwordCredential) {
+      return { created: false, existing: state.passwordCredential };
+    }
+    state.passwordCredential = cred;
+    this.writeState(state);
+    return { created: true };
+  }
+
+  async savePasswordCredential(cred: AdminPasswordCredential): Promise<void> {
+    const state = this.readState();
+    state.passwordCredential = cred;
+    this.writeState(state);
+  }
+
+  async getBackupMetadata(): Promise<BackupMetadataRecord | null> {
+    return this.readState().backupMetadata;
+  }
+
+  async saveBackupMetadata(meta: BackupMetadataRecord): Promise<void> {
+    const state = this.readState();
+    state.backupMetadata = meta;
+    this.writeState(state);
+  }
+
+  async saveSnapshot(
+    id: string,
+    payload: Record<string, unknown>,
+    summary: SnapshotSummary
+  ): Promise<void> {
+    const state = this.readState();
+    state.snapshots = [{ ...summary, id, payload }, ...state.snapshots].slice(0, 20);
+    this.writeState(state);
+  }
+
+  async listSnapshots(): Promise<SnapshotSummary[]> {
+    return this.readState().snapshots.map(({ payload: _p, ...summary }) => summary);
   }
 
   async putSession(session: StoredAdminSession): Promise<void> {
@@ -315,6 +501,9 @@ export class FailClosedCloudMemoryStore implements AdminPersistenceBackend {
     "Firestore Admin IAM ('roles/datastore.user') yetishmaganligi sababli fail-closed vaqtinchalik xotira ishlamoqda: bekor qilingan sessiyalar qayta tiklanmaydi va Cloud Run qayta ishga tushganda barcha eski sessiyalar avtomatik rad etiladi.";
 
   private owner: PermanentAdminOwnerRecord | null = null;
+  private passwordCredential: AdminPasswordCredential | null = null;
+  private backupMetadata: BackupMetadataRecord | null = null;
+  private snapshots: Array<SnapshotSummary & { payload?: Record<string, unknown> }> = [];
   private readonly sessions = new Map<string, StoredAdminSession>();
 
   async getOwner(): Promise<PermanentAdminOwnerRecord | null> {
@@ -332,10 +521,59 @@ export class FailClosedCloudMemoryStore implements AdminPersistenceBackend {
   }
 
   async bumpOwnerTokenVersion(uid: string): Promise<number> {
-    if (!this.owner || this.owner.uid !== uid) return 1;
-    this.owner.tokenVersion += 1;
-    this.owner.updatedAt = new Date().toISOString();
-    return this.owner.tokenVersion;
+    let next = 2;
+    if (this.owner && this.owner.uid === uid) {
+      this.owner.tokenVersion += 1;
+      this.owner.updatedAt = new Date().toISOString();
+      next = this.owner.tokenVersion;
+    }
+    if (this.passwordCredential && this.passwordCredential.ownerUid === uid) {
+      this.passwordCredential.tokenVersion = Math.max(
+        next,
+        (this.passwordCredential.tokenVersion || 1) + 1
+      );
+      this.passwordCredential.updatedAt = new Date().toISOString();
+      next = this.passwordCredential.tokenVersion;
+    }
+    return next;
+  }
+
+  async getPasswordCredential(): Promise<AdminPasswordCredential | null> {
+    return this.passwordCredential ? { ...this.passwordCredential } : null;
+  }
+
+  async claimPasswordCredentialOnce(
+    cred: AdminPasswordCredential
+  ): Promise<{ created: boolean; existing?: AdminPasswordCredential }> {
+    if (this.passwordCredential) {
+      return { created: false, existing: { ...this.passwordCredential } };
+    }
+    this.passwordCredential = { ...cred };
+    return { created: true };
+  }
+
+  async savePasswordCredential(cred: AdminPasswordCredential): Promise<void> {
+    this.passwordCredential = { ...cred };
+  }
+
+  async getBackupMetadata(): Promise<BackupMetadataRecord | null> {
+    return this.backupMetadata ? { ...this.backupMetadata } : null;
+  }
+
+  async saveBackupMetadata(meta: BackupMetadataRecord): Promise<void> {
+    this.backupMetadata = { ...meta };
+  }
+
+  async saveSnapshot(
+    id: string,
+    payload: Record<string, unknown>,
+    summary: SnapshotSummary
+  ): Promise<void> {
+    this.snapshots = [{ ...summary, id, payload }, ...this.snapshots].slice(0, 20);
+  }
+
+  async listSnapshots(): Promise<SnapshotSummary[]> {
+    return this.snapshots.map(({ payload: _p, ...summary }) => summary);
   }
 
   async putSession(session: StoredAdminSession): Promise<void> {
@@ -410,7 +648,32 @@ export class AdminSessionManager {
     this.backend = next;
   }
 
-  async createSession(owner: PermanentAdminOwnerRecord, now = Date.now()): Promise<{
+  private readonly recentErrors: PersistenceErrorRecord[] = [];
+
+  recordPersistenceError(operation: string, path: string, message: string): void {
+    this.recentErrors.unshift({
+      timestamp: new Date().toISOString(),
+      operation,
+      path,
+      message: message.slice(0, 260),
+    });
+    if (this.recentErrors.length > 20) {
+      this.recentErrors.length = 20;
+    }
+  }
+
+  getRecentPersistenceErrors(): PersistenceErrorRecord[] {
+    return [...this.recentErrors];
+  }
+
+  async createSession(
+    owner: Pick<PermanentAdminOwnerRecord, 'uid' | 'email' | 'displayName' | 'tokenVersion'> & {
+      username?: string;
+      authMethod?: 'google' | 'password';
+      passwordChangeRequired?: boolean;
+    },
+    now = Date.now()
+  ): Promise<{
     cookieToken: string;
     session: StoredAdminSession;
   }> {
@@ -425,6 +688,9 @@ export class AdminSessionManager {
       uid: owner.uid,
       email: owner.email,
       displayName: owner.displayName,
+      username: owner.username,
+      authMethod: owner.authMethod || 'google',
+      passwordChangeRequired: Boolean(owner.passwordChangeRequired),
       role: 'admin',
       tokenVersion: owner.tokenVersion,
       status: 'active',
@@ -482,16 +748,40 @@ export class AdminSessionManager {
       return { valid: false, reason: 'secret_mismatch' };
     }
 
-    const owner = await this.backend.getOwner();
-    if (!owner || !owner.isActive || owner.uid !== stored.uid) {
+    // Verify active owner OR active password credential & matching tokenVersion
+    const [owner, passwordCred] = await Promise.all([
+      this.backend.getOwner(),
+      this.backend.getPasswordCredential(),
+    ]);
+
+    const matchesOwner = Boolean(owner && owner.isActive && owner.uid === stored.uid);
+    const matchesPasswordAdmin = Boolean(
+      passwordCred && passwordCred.ownerUid === stored.uid
+    );
+
+    if (!matchesOwner && !matchesPasswordAdmin) {
       return { valid: false, reason: 'owner_inactive' };
     }
 
-    if (stored.tokenVersion !== owner.tokenVersion) {
+    const expectedVersion = Math.max(
+      matchesOwner ? Number(owner?.tokenVersion || 1) : 1,
+      matchesPasswordAdmin ? Number(passwordCred?.tokenVersion || 1) : 1
+    );
+
+    if (stored.tokenVersion !== expectedVersion) {
       return { valid: false, reason: 'version_mismatch' };
     }
 
-    return { valid: true, session: stored };
+    // Reflect live mustChangePassword state dynamically
+    const effectiveSession: StoredAdminSession = {
+      ...stored,
+      passwordChangeRequired:
+        stored.authMethod === 'password'
+          ? Boolean(passwordCred?.mustChangePassword)
+          : Boolean(stored.passwordChangeRequired),
+    };
+
+    return { valid: true, session: effectiveSession };
   }
 
   async revokeCookieToken(cookieToken: string | null | undefined, now = Date.now()): Promise<{

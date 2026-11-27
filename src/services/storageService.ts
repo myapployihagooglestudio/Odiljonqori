@@ -69,7 +69,146 @@ const STORAGE_KEYS = {
   HISTORY: 'odiljon_qori_history',
   ADMIN_LOGS_CACHE: 'odiljon_qori_admin_logs_cache',
   SNAPSHOTS_CACHE: 'odiljon_qori_snapshots_cache',
+  PENDING_WRITES: 'odiljon_qori_pending_writes_v1',
 };
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId: string | undefined;
+    email: string | null | undefined;
+    emailVerified: boolean | undefined;
+    isAnonymous: boolean | undefined;
+  };
+}
+
+export function buildFirestoreErrorInfo(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): FirestoreErrorInfo {
+  const errMsg = error instanceof Error ? error.message : String(error);
+  return {
+    error: errMsg,
+    operationType,
+    path,
+    authInfo: {
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+    },
+  };
+}
+
+export function logFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): FirestoreErrorInfo {
+  const info = buildFirestoreErrorInfo(error, operationType, path);
+  console.error('Firestore Error:', JSON.stringify(info));
+  return info;
+}
+
+export interface PendingWriteItem {
+  key: string;
+  type: 'surah' | 'ayahs';
+  surahNumber: number;
+  label: string;
+  payload: Surah | Ayah[];
+  error: string;
+  queuedAt: string;
+  attempts: number;
+}
+
+export function getPendingWrites(): PendingWriteItem[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.PENDING_WRITES);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function queuePendingWrite(
+  item: Omit<PendingWriteItem, 'queuedAt' | 'attempts'>
+): PendingWriteItem[] {
+  const list = getPendingWrites();
+  const idx = list.findIndex((entry) => entry.key === item.key);
+  const nextEntry: PendingWriteItem = {
+    ...item,
+    queuedAt: new Date().toISOString(),
+    attempts: idx !== -1 ? (list[idx].attempts || 1) + 1 : 1,
+  };
+  if (idx !== -1) {
+    list[idx] = nextEntry;
+  } else {
+    list.unshift(nextEntry);
+  }
+  try {
+    localStorage.setItem(STORAGE_KEYS.PENDING_WRITES, JSON.stringify(list.slice(0, 50)));
+  } catch {
+    // ignore storage quota
+  }
+  return list;
+}
+
+export function discardPendingWrite(key: string): PendingWriteItem[] {
+  const next = getPendingWrites().filter((item) => item.key !== key);
+  try {
+    localStorage.setItem(STORAGE_KEYS.PENDING_WRITES, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+export async function retryPendingWrites(
+  adminUser: AdminActor | null
+): Promise<{ succeeded: number; failed: number; remaining: PendingWriteItem[]; lastError?: string }> {
+  const queue = getPendingWrites();
+  let succeeded = 0;
+  let failed = 0;
+  let lastError: string | undefined;
+
+  for (const item of queue) {
+    if (item.type === 'surah') {
+      const res = await updateSurah(item.payload as Surah, adminUser);
+      if (res.success) {
+        discardPendingWrite(item.key);
+        succeeded += 1;
+      } else {
+        failed += 1;
+        lastError = res.error;
+      }
+    } else if (item.type === 'ayahs') {
+      const res = await saveAyahsForSurah(item.surahNumber, item.payload as Ayah[], adminUser);
+      if (res.success) {
+        discardPendingWrite(item.key);
+        succeeded += 1;
+      } else {
+        failed += 1;
+        lastError = res.error;
+      }
+    }
+  }
+
+  return { succeeded, failed, remaining: getPendingWrites(), lastError };
+}
 
 // ==========================================
 // 1. SURAHS MANAGEMENT (FIRESTORE PRIMARY)
@@ -171,7 +310,7 @@ export async function getSurahByNumber(number: number): Promise<Surah | null> {
 export async function updateSurah(
   updated: Surah, 
   adminUser: AdminActor | null
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; queuedForRetry?: boolean; error?: string }> {
   // Verify Admin Permissions
   if (!adminUser) {
     return { success: false, error: "Avtorizatsiya talab qilinadi: Admin tizimga kirmagan." };
@@ -183,9 +322,21 @@ export async function updateSurah(
   }
 
   if (!db) {
-    return { 
-      success: false, 
-      error: firebaseConfigError || "Firebase Firestore ulanmagan. Iltimos, avval Firebase sozlamalarini kiriting." 
+    const errMsg =
+      firebaseConfigError ||
+      "FIRESTORE ULANMAGAN: Ma'lumot Firestore'ga saqlanmadi (vaqtinchalik navbatga olindi).";
+    queuePendingWrite({
+      key: `surah:${updated.number}`,
+      type: 'surah',
+      surahNumber: updated.number,
+      label: `${updated.number}-sura (${updated.nameUzbek})`,
+      payload: updated,
+      error: errMsg,
+    });
+    return {
+      success: false,
+      queuedForRetry: true,
+      error: errMsg,
     };
   }
 
@@ -205,9 +356,10 @@ export async function updateSurah(
     };
 
     await setDoc(docRef, payload, { merge: true });
+    discardPendingWrite(`surah:${updated.number}`);
 
     // 3. Update local cache only AFTER Firestore write succeeded
-    const cached = await getAllSurahs();
+    const cached = await getAllSurahs({ includeUnpublished: true });
     const idx = cached.findIndex((s) => s.number === updated.number);
     if (idx !== -1) {
       cached[idx] = { ...updated, updatedAt: payload.updatedAt, updatedBy: actorName };
@@ -224,10 +376,20 @@ export async function updateSurah(
 
     return { success: true };
   } catch (err) {
-    console.error('Firestore write error in updateSurah:', err);
+    const errInfo = logFirestoreError(err, OperationType.WRITE, `surahs/${updated.number}`);
+    const errMsg = `Firestore yozish xatoligi (saqlanmadi): ${errInfo.error}`;
+    queuePendingWrite({
+      key: `surah:${updated.number}`,
+      type: 'surah',
+      surahNumber: updated.number,
+      label: `${updated.number}-sura (${updated.nameUzbek})`,
+      payload: updated,
+      error: errMsg,
+    });
     return { 
-      success: false, 
-      error: `Firestore yozish xatoligi: ${(err as Error).message}` 
+      success: false,
+      queuedForRetry: true,
+      error: errMsg 
     };
   }
 }
@@ -315,7 +477,7 @@ export async function saveAyahsForSurah(
   surahNumber: number,
   ayahs: Ayah[],
   adminUser: AdminActor | null
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; queuedForRetry?: boolean; error?: string }> {
   if (!adminUser) {
     return { success: false, error: "Avtorizatsiya talab qilinadi: Admin tizimga kirmagan." };
   }
@@ -326,7 +488,18 @@ export async function saveAyahsForSurah(
   }
 
   if (!db) {
-    return { success: false, error: firebaseConfigError || "Firebase Firestore ulanmagan." };
+    const errMsg =
+      firebaseConfigError ||
+      "FIRESTORE ULANMAGAN: Oyat vaqtlari Firestore'ga saqlanmadi (qayta urinish navbatiga qo'shildi).";
+    queuePendingWrite({
+      key: `ayahs:${surahNumber}`,
+      type: 'ayahs',
+      surahNumber,
+      label: `${surahNumber}-sura oyatlari (${ayahs.length} oyat)`,
+      payload: ayahs,
+      error: errMsg,
+    });
+    return { success: false, queuedForRetry: true, error: errMsg };
   }
 
   try {
@@ -350,7 +523,9 @@ export async function saveAyahsForSurah(
       await batch.commit();
     }
 
-    // Update local cache
+    discardPendingWrite(`ayahs:${surahNumber}`);
+
+    // Update local cache only after Firestore commit succeeded
     const cacheKey = `${STORAGE_KEYS.AYAHS_CACHE_PREFIX}${surahNumber}`;
     localStorage.setItem(cacheKey, JSON.stringify(ayahs));
 
@@ -375,10 +550,20 @@ export async function saveAyahsForSurah(
 
     return { success: true };
   } catch (err) {
-    console.error('Firestore saveAyahs error:', err);
+    const errInfo = logFirestoreError(err, OperationType.WRITE, `surahs/${surahNumber}/ayahs`);
+    const errMsg = `Firestore'ga oyatlarni saqlashda xatolik (saqlanmadi): ${errInfo.error}`;
+    queuePendingWrite({
+      key: `ayahs:${surahNumber}`,
+      type: 'ayahs',
+      surahNumber,
+      label: `${surahNumber}-sura oyatlari (${ayahs.length} oyat)`,
+      payload: ayahs,
+      error: errMsg,
+    });
     return { 
-      success: false, 
-      error: `Firestore'ga oyatlarni saqlashda xatolik: ${(err as Error).message}` 
+      success: false,
+      queuedForRetry: true,
+      error: errMsg 
     };
   }
 }

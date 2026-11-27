@@ -280,3 +280,114 @@ export async function fetchAdminAnalytics(): Promise<{
     return { ok: false, error: err?.message || 'Tarmoq xatosi' };
   }
 }
+
+// =========================================================================
+// ADMIN SERVER BACKUP, AUDIO INTEGRITY CHECK & SNAPSHOT-FIRST RESTORE
+// =========================================================================
+
+export interface ServerBackupPayload {
+  ok: true;
+  schemaVersion: string;
+  exportedAt: string;
+  exportedBy: string;
+  persistenceMode: string;
+  counts: Record<string, number>;
+  audioIntegrity: {
+    checked: boolean;
+    warningsCount: number;
+    issues: Array<{ surahId: string; issue: string }>;
+  };
+  collections: Record<string, any>;
+}
+
+export interface ServerSnapshotSummary {
+  id: string;
+  createdAt: string;
+  createdBy: string;
+  reason: string;
+  counts: Record<string, number>;
+}
+
+export async function downloadServerBackup(): Promise<{
+  ok: boolean;
+  backup?: ServerBackupPayload;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch('/api/cms/backup', {
+      method: 'GET',
+      credentials: 'include',
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data?.ok) {
+      return { ok: false, error: data?.error || `Server zaxirasi olinmadi (HTTP ${resp.status}).` };
+    }
+    return { ok: true, backup: data as ServerBackupPayload };
+  } catch (err: any) {
+    return { ok: false, error: `Tarmoq xatosi: ${err?.message || 'Aloqa uzildi'}` };
+  }
+}
+
+export async function fetchServerSnapshots(): Promise<{
+  ok: boolean;
+  snapshots: ServerSnapshotSummary[];
+  error?: string;
+}> {
+  try {
+    const resp = await fetch('/api/cms/snapshots', {
+      method: 'GET',
+      credentials: 'include',
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data?.ok) {
+      return {
+        ok: false,
+        snapshots: [],
+        error: data?.error || `Snapshotlar yuklanmadi (HTTP ${resp.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      snapshots: Array.isArray(data.snapshots) ? data.snapshots : [],
+    };
+  } catch (err: any) {
+    return { ok: false, snapshots: [], error: err?.message || 'Tarmoq xatosi' };
+  }
+}
+
+export async function restoreServerBackup(
+  backup: unknown,
+  confirmRestore: boolean
+): Promise<{
+  ok: boolean;
+  snapshotId?: string;
+  restoredCounts?: Record<string, number>;
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch('/api/cms/restore', {
+      method: 'POST',
+      credentials: 'include',
+      headers: getAdminCsrfHeaders(true),
+      body: JSON.stringify({ confirmRestore, backup }),
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data?.ok) {
+      return {
+        ok: false,
+        snapshotId: data?.snapshotId,
+        error: data?.error || `Zaxirani tiklash rad etildi (HTTP ${resp.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      snapshotId: data.snapshotId,
+      restoredCounts: data.restoredCounts,
+      message: data.message,
+    };
+  } catch (err: any) {
+    return { ok: false, error: `Tarmoq xatosi: ${err?.message || 'Aloqa uzildi'}` };
+  }
+}
+

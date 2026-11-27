@@ -66,6 +66,7 @@ export interface ServerFirebaseDiagnostics {
     revision: string | null;
     adcAvailable: boolean;
     adcDetail: string;
+    serviceAccountStatus: string;
   };
   project: {
     projectId: string | null;
@@ -79,6 +80,8 @@ export interface ServerFirebaseDiagnostics {
     firebaseAdminSdk: { ok: boolean; detail: string };
     firebaseAuth: { ok: boolean; detail: string };
     firestore: { ok: boolean; detail: string };
+    firestoreRead: { ok: boolean; latencyMs?: number; detail: string };
+    firestoreWrite: { ok: boolean; verifiedReadBack?: boolean; cleanedUp?: boolean; latencyMs?: number; detail: string };
     storage: { ok: boolean; detail: string };
   };
   iamPermissions: IamPermissionDiagnostic[];
@@ -87,6 +90,18 @@ export interface ServerFirebaseDiagnostics {
     restartSafe: boolean;
     detail: string;
   };
+  backupStatus?: {
+    lastBackupAt: string | null;
+    lastBackupBy: string | null;
+    collectionsSummary: Record<string, number> | null;
+    audioIntegrityWarnings: number;
+  };
+  recentPersistenceErrors?: Array<{
+    timestamp: string;
+    operation: string;
+    path: string;
+    message: string;
+  }>;
 }
 
 export interface VerifiedGoogleIdentity {
@@ -860,42 +875,121 @@ export class FirebaseAdminRuntime {
       });
     }
 
-    // 2. Firestore Admin connectivity & roles/datastore.user check
-    let firestoreDiag = { ok: false, detail: "Firebase loyihasi sozlanmagan." };
+    // 2. Real Firestore Admin READ (system/healthcheck) AND WRITE/READ/DELETE (_diagnostics/phase02_write_probe)
+    let firestoreDiag = { ok: false, detail: 'Firebase loyihasi sozlanmagan.' };
+    let firestoreReadDiag: { ok: boolean; latencyMs?: number; detail: string } = {
+      ok: false,
+      detail: 'Firebase loyihasi sozlanmagan.',
+    };
+    let firestoreWriteDiag: {
+      ok: boolean;
+      verifiedReadBack?: boolean;
+      cleanedUp?: boolean;
+      latencyMs?: number;
+      detail: string;
+    } = {
+      ok: false,
+      verifiedReadBack: false,
+      cleanedUp: false,
+      detail: 'Firebase loyihasi sozlanmagan.',
+    };
+
     if (adminInit.ok && adminInit.app && effectiveProjectId) {
-      try {
-        const dbAdmin = this.getAdminFirestore();
-        if (dbAdmin) {
-          await dbAdmin.collection('system').doc('healthcheck').get();
-          firestoreDiag = {
+      const dbAdmin = this.getAdminFirestore();
+      if (dbAdmin) {
+        // 2a. Real READ probe: system/healthcheck
+        const readStart = Date.now();
+        try {
+          const hcSnap = await dbAdmin.collection('system').doc('healthcheck').get();
+          const readLatency = Date.now() - readStart;
+          firestoreReadDiag = {
             ok: true,
-            detail: `Firestore server ulanishi faol (database: ${projectInfo.firestoreDatabaseId}).`,
+            latencyMs: readLatency,
+            detail: hcSnap.exists
+              ? `system/healthcheck hujjati muvaffaqiyatli o'qildi (${readLatency}ms).`
+              : `Firestore o'qish ulanishi tasdiqlandi (${readLatency}ms, healthcheck hujjati hali yaratilmagan).`,
           };
-          iamPermissions.push({
-            capability: 'Firestore Server Read/Write (Sessions & Owner Registry)',
-            role: 'roles/datastore.user',
-            status: 'ok',
-            detail: 'Firestore Admin SDK orqali ulanish tasdiqlandi.',
-          });
+        } catch (err: any) {
+          const msg = sanitizeErrorMessage(err);
+          const apiDisabled = msg.includes('has not been used in project') || msg.includes('disabled');
+          const perm = isPermissionDeniedError(err);
+          firestoreReadDiag = {
+            ok: false,
+            latencyMs: Date.now() - readStart,
+            detail: apiDisabled
+              ? `Cloud Firestore API (${effectiveProjectId}) loyihada yoqilmagan: firestore.googleapis.com API'ni yoqing.`
+              : perm
+              ? "Firestore o'qish ruxsati yetishmayapti (PERMISSION_DENIED). Cloud Run Service Account'ga 'roles/datastore.user' bering."
+              : `Firestore o'qish xatoligi: ${msg}`,
+          };
         }
-      } catch (err: any) {
-        const perm = isPermissionDeniedError(err);
+
+        // 2b. Real WRITE -> READ-BACK -> DELETE probe on dedicated _diagnostics collection
+        const writeStart = Date.now();
+        try {
+          const probeRef = dbAdmin.collection('_diagnostics').doc('phase02_write_probe');
+          const probeToken = `probe_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          await probeRef.set({
+            probeToken,
+            checkedAt,
+            databaseId: projectInfo.firestoreDatabaseId,
+          });
+          const verifySnap = await probeRef.get();
+          const verifiedReadBack =
+            verifySnap.exists && verifySnap.data()?.probeToken === probeToken;
+          await probeRef.delete();
+          const writeLatency = Date.now() - writeStart;
+
+          firestoreWriteDiag = {
+            ok: verifiedReadBack,
+            verifiedReadBack,
+            cleanedUp: true,
+            latencyMs: writeLatency,
+            detail: verifiedReadBack
+              ? `Haqiqiy Firestore yozish, qayta o'qish va tozalash testi o'tdi (${writeLatency}ms).`
+              : 'Yozilgan test hujjati qayta o‘qishda tasdiqlanmadi.',
+          };
+        } catch (err: any) {
+          const msg = sanitizeErrorMessage(err);
+          const apiDisabled = msg.includes('has not been used in project') || msg.includes('disabled');
+          const perm = isPermissionDeniedError(err);
+          firestoreWriteDiag = {
+            ok: false,
+            verifiedReadBack: false,
+            cleanedUp: false,
+            latencyMs: Date.now() - writeStart,
+            detail: apiDisabled
+              ? `Cloud Firestore API (${effectiveProjectId}) yoqilmaganligi sababli yozish testi bajarilmadi.`
+              : perm
+              ? "Firestore yozish ruxsati yetishmayapti (PERMISSION_DENIED). 'roles/datastore.user' roli zarur."
+              : `Firestore yozish xatoligi: ${msg}`,
+          };
+        }
+
+        const bothOk = firestoreReadDiag.ok && firestoreWriteDiag.ok;
         firestoreDiag = {
-          ok: false,
-          detail: perm
-            ? "Firestore ruxsati yetishmayapti (PERMISSION_DENIED). Cloud Run Service Account'ga 'roles/datastore.user' rolini bering."
-            : `Firestore ulanish xatoligi: ${sanitizeErrorMessage(err)}`,
+          ok: bothOk,
+          detail: bothOk
+            ? `Firestore Read & Write to'liq faol (database: ${projectInfo.firestoreDatabaseId}).`
+            : firestoreWriteDiag.detail || firestoreReadDiag.detail,
         };
+
         iamPermissions.push({
-          capability: 'Firestore Server Read/Write (Sessions & Owner Registry)',
+          capability: 'Firestore Server Read/Write (Sessions, Surahs & CMS)',
           role: 'roles/datastore.user',
-          status: perm ? 'missing_permission' : 'error',
+          status: bothOk
+            ? 'ok'
+            : firestoreReadDiag.detail.includes('PERMISSION_DENIED') ||
+              firestoreWriteDiag.detail.includes('PERMISSION_DENIED') ||
+              firestoreReadDiag.detail.includes('yoqilmagan')
+            ? 'missing_permission'
+            : 'error',
           detail: firestoreDiag.detail,
         });
       }
     } else {
       iamPermissions.push({
-        capability: 'Firestore Server Read/Write (Sessions & Owner Registry)',
+        capability: 'Firestore Server Read/Write (Sessions, Surahs & CMS)',
         role: 'roles/datastore.user',
         status: 'unconfigured',
         detail: 'Firebase Project ID aniqlangach tekshiriladi.',
@@ -967,6 +1061,13 @@ export class FirebaseAdminRuntime {
         revision: this.env.K_REVISION || null,
         adcAvailable: adc.ok,
         adcDetail: adc.detail,
+        serviceAccountStatus: this.isCloudRun()
+          ? adc.ok
+            ? `Cloud Run biriktirilgan xizmat hisobi (ADC faol · ${this.env.K_SERVICE || 'service'})`
+            : 'Cloud Run xizmat hisobi ADC tokeni olinmadi'
+          : adc.ok
+          ? 'Lokal gcloud ADC biriktirilgan'
+          : 'Lokal muhit (Cloud Run xizmat hisobi biriktirilmagan)',
       },
       project: {
         projectId: effectiveProjectId,
@@ -980,10 +1081,16 @@ export class FirebaseAdminRuntime {
         firebaseAdminSdk: { ok: adminInit.ok, detail: adminInit.detail },
         firebaseAuth: authDiag,
         firestore: firestoreDiag,
+        firestoreRead: firestoreReadDiag,
+        firestoreWrite: firestoreWriteDiag,
         storage: storageDiag,
       },
       iamPermissions,
-      sessionPersistence,
+      sessionPersistence: {
+        mode: sessionPersistence.mode,
+        restartSafe: sessionPersistence.restartSafe,
+        detail: sessionPersistence.detail,
+      },
     };
   }
 
